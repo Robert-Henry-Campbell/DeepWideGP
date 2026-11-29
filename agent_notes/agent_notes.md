@@ -1668,3 +1668,33 @@ are untouched.
 - `CLAUDE.md` gains Robert's "Write-ups and figures" section: a short, scientific `methods.md` and `results.md` per
   analysis, and every figure as a `.png`, `.data.csv` and `.legend.txt` of one name, in Nature size and style. The
   project-wide `/mnt/sdg/robert/deepwidegp/CLAUDE.md` carries the same text as its section 10. No code changed.
+
+## 2026-11-29 (04:40 UTC) — WideDeepGP-snp: risk-allele inputs from an on-the-fly fold GWAS, and two learned-weight options (Robert, 29 Nov 2026)
+
+Robert's decisions of 29 Nov: the SNP-level LD-block model is named WideDeepGP-snp (the 22 Nov final model is
+WideDeepGP-ridge); no clumping or thresholding, all 1,258,200 SNPs; risk-allele dosages for all 30 diseases; a quick GWAS
+on a GPU, run on the fly and not saved; SNP-ID options 3 and 4 to be trialled at the top rung and adopted if nominally
+better. Plan: `~/.claude/plans/widedeepgp-snp.md`. Evidence behind the decisions: `runs/risk_allele_selection/`.
+
+- **`widedeepgp/riskalleles.py` (new).** `fold_tables(dm, device)` reads the training split once, exactly as the model
+  reads it, and accumulates X'[Y, 1, C] and the sums of squares per fold on the GPU. From these comes the
+  covariate-adjusted linear score test of every SNP and label on the participants outside each fold. It returns the sign
+  of each effect (int8 [folds, SNPs, labels]), optionally the |z| bin, and a digest. No statistic is written.
+- **`widedeepgp/model.py`.** With `hp["risk"]`, SNP mode takes one input per SNP and label: the dosage times the sign of
+  the participant's own fold (`_risk_weights`, applied in `_encode`). The tables are persistent buffers, so a
+  checkpoint is scored without the training data. Three optional learned weights multiply the signs by one plus:
+  `risk_gain` (a number per SNP and label), `risk_lut` (a number per |z| bin) and `risk_net` (a small network on per-SNP
+  annotation vectors). All start at zero, so each model starts as the plain risk-allele model. The annotation vectors
+  then feed `risk_net` and not the older gain/offset hook.
+- **`widedeepgp/train.py`.** `--risk` runs the fold GWAS before the model is built and refuses blocks mode; `--folds` in
+  SNP mode without `--risk` is refused. `load_annotations` takes a file path and cuts the arrays by LD block. A resume
+  is refused when the fold GWAS gives other tables than the checkpoint's.
+- **`args_generator.py`.** `--risk`, `--risk_gain`, `--risk_z`, `--risk_annot <npz>`.
+- **Tests.** `tests/test_ml_risk.py` (8): the score test against a direct projection; the tables against a direct
+  calculation; a fold's table unmoved when its own participants' labels are flipped; each participant's own signs; the
+  learned weights starting as the plain signs; the tables in the checkpoint; refusals. `tests/test_ml_risk_gpu.py` (6): a
+  run with each mixer re-scores to its record from the checkpoint alone and resumes; each learned weight trains; a resume
+  on other folds is refused. The SNP encoders need a GPU, so the model-calling tests skip on the CPU.
+- **Measured at the top rung's shape** (431 LD blocks, 1,258,200 SNPs, Mamba, batch 16, bf16, a free GPU): signs only
+  1.90 s a step and 21.4 GiB; a weight per SNP and label 2.31 s, 22.6 GiB, 47.3M weights; the |z| lookup 2.35 s after
+  replacing advanced indexing by `index_select` (13.6 s before: its backward sorted 189M indices).

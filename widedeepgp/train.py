@@ -25,6 +25,7 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from genostore.datamodule import SNPStoreDataModule, dataset_dir, is_store_dataset, load_partition
 
 from . import metrics as M
+from . import riskalleles
 from .blockencoder import table_learning_rate
 from .callbacks import EarlyStoppingOnce, OptunaPruning, RunCheckpoint, RunLog, Snapshots, snapshot_steps
 from .losses import WideLoss, label_counts
@@ -76,11 +77,21 @@ def train_labels(dm):
     return y[:, None] if y.ndim < 2 else y
 
 
-def load_annotations(dm):
-    """Annotation vectors standardised per channel over the model's SNPs (constant ones only centred)."""
-    annot, names = dm.annotations()
+def load_annotations(dm, path=None):
+    """Annotation vectors standardised per channel over the model's SNPs (constant ones only centred), one array per
+    input sequence: the dataset's own, or those of ``path`` (an npz with one [n, A] array per chromosome, chr<c>)."""
+    if path:
+        z = np.load(path)
+        if any(z[f"chr{c}"].shape[0] != dm.store.n_variants(c) for seq in dm.regions for c, _, _ in seq):
+            raise ValueError(f"{path}: an annotation array does not have one row per SNP of its chromosome")
+        annot = [np.concatenate([np.asarray(z[f"chr{c}"][v0:v1], dtype=np.float32) for c, v0, v1 in seq]) for seq in dm.regions]
+        names = [str(n) for n in z["names"]] if "names" in z.files else [f"a{i}" for i in range(annot[0].shape[1])]
+    else:
+        annot, names = dm.annotations()
     if annot is None:
         raise ValueError("--annot was given but the dataset's store.json names no annotations")
+    if hasattr(dm, "cuts"):                              # one input sequence per LD block
+        annot = [b for a, c in zip(annot, dm.cuts) for b in np.split(a, np.cumsum(c)[:-1])]
     allv = np.concatenate(annot, axis=0).astype(np.float64)
     mean, sd = allv.mean(0), allv.std(0)
     sd = np.where(sd > 0, sd, 1.0)
@@ -106,13 +117,17 @@ def schedule(cfg, n_train):
             "optimizer_steps": n_val * per_val // acc, "accumulate": acc}
 
 
-def model_hparams(cfg, dm, sched=None, annot_names=None, annot=None):
+def model_hparams(cfg, dm, sched=None, annot_names=None, annot=None, risk=None):
     """Everything needed to rebuild the model, as a plain dict saved in every checkpoint; ``annot``,
-    the standardised annotation matrices, is kept as a digest."""
+    the standardised annotation matrices, and ``risk``, the risk-allele tables, are kept as digests."""
     names = dm.label_names if dm.multilabel else ["label"]
+    risk_on = bool(getattr(cfg, "risk", False))
     return {
         "d_model": int(cfg.d_model), "e_layers": int(cfg.e_layers), "dropout": float(cfg.dropout),
-        "enc_in": int(cfg.enc_in), "n_heads": int(cfg.n_heads), "n_fcn": int(cfg.n_fcn),
+        "enc_in": len(names) if risk_on else int(cfg.enc_in), "n_heads": int(cfg.n_heads), "n_fcn": int(cfg.n_fcn),
+        "risk": risk_on, "risk_folds": int(dm.n_folds) if risk_on else 0, "risk_gain": bool(getattr(cfg, "risk_gain", False)),
+        "risk_z": bool(getattr(cfg, "risk_z", False)), "risk_annot": getattr(cfg, "risk_annot", None) or None,
+        "risk_digest": risk["digest"] if risk else None,
         "snp_embed": cfg.snp_embed, "final_pool": cfg.final_pool, "bi_direct": bool(cfg.bi_direct),
         "mixer": cfg.mixer, "m3_d_state": cfg.m3_d_state, "head_hidden": int(cfg.head_hidden),
         "use_cov": bool(cfg.use_cov) and dm.data_mode == "snps_covs", "n_cov": int(dm.n_cov),
@@ -183,16 +198,22 @@ def wide_hparams(cfg, dm):
             "prs_grid": grid}
 
 
-def build_model(cfg, dm, sched=None):
-    annot, annot_names = load_annotations(dm) if cfg.annot else (None, None)
-    return WideDeepGP(model_hparams(cfg, dm, sched, annot_names, annot), dm.pos_chr, annot, dm.partition)
+def build_model(cfg, dm, sched=None, risk=None):
+    path = getattr(cfg, "risk_annot", None)
+    annot, annot_names = load_annotations(dm, path) if cfg.annot or path else (None, None)
+    model = WideDeepGP(model_hparams(cfg, dm, sched, annot_names, annot, risk), dm.pos_chr, annot, dm.partition)
+    if risk:                                             # the tables of riskalleles.fold_tables, saved with the model
+        model.risk_sign.copy_(torch.from_numpy(risk["sign"]))
+        if risk["bins"] is not None:
+            model.risk_bin.copy_(torch.from_numpy(risk["bins"]))
+    return model
 
 
 def load_model(path, dm, device="cpu"):
     """Rebuild a model from a snapshot or checkpoint written by a run, for the dataset ``dm``."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     hp = ckpt["hyper_parameters"]["hp"]
-    annot = load_annotations(dm)[0] if hp.get("annot_dim") else None
+    annot = load_annotations(dm, hp.get("risk_annot"))[0] if hp.get("annot_dim") else None
     model = WideDeepGP(hp, dm.pos_chr, annot, dm.partition)
     model.on_load_checkpoint(ckpt)
     model.load_state_dict(ckpt["state_dict"])
@@ -340,6 +361,9 @@ def check_resume_tables(ckpt_path, hp, loss=None):
                          f"has --wide {hp.get('wide', 'off')} (runs made before the linear PRS path need --wide off)")
     if old.get("pos_digest") != hp.get("pos_digest") or list(old.get("seq_len", [])) != list(hp["seq_len"]):
         raise ValueError(f"cannot resume from {ckpt_path}: it was trained on other SNP positions")
+    if old.get("risk_digest") != hp.get("risk_digest"):
+        raise ValueError(f"cannot resume from {ckpt_path}: its risk-allele tables differ from the ones this run's fold "
+                         f"GWAS gives (other training participants, labels or folds?)")
     if int(old.get("annot_dim", 0)) != int(hp.get("annot_dim", 0)):
         raise ValueError(f"cannot resume from {ckpt_path}: it was trained with annot_dim {old.get('annot_dim', 0)}, "
                          f"this run has {hp.get('annot_dim', 0)}")
@@ -433,7 +457,15 @@ def run_training(cfg, trial=None, extra_callbacks=()):
     sched = schedule(cfg, n_train)
     dm.train_sampler = make_sampler(cfg.sampler, y_train, cfg.batch_size, sched["batches_per_validation"],
                                     seed=int(cfg.seed))
-    model = build_model(cfg, dm, sched)
+    risk, snp_mode = None, getattr(cfg, "input_mode", "snps") == "snps"
+    if getattr(cfg, "risk", False):                      # the quick GWAS per fold, on the fly: its statistics are not kept
+        if not snp_mode:
+            raise ValueError("--risk belongs to --input_mode snps")
+        risk = riskalleles.fold_tables(dm, "cuda" if torch.cuda.is_available() else "cpu", bool(getattr(cfg, "risk_z", False)))
+        print(f"risk-allele tables from the fold GWAS ({risk['seconds']:.0f} s, digest {risk['digest']})", flush=True)
+    elif snp_mode and dm.folds:
+        raise ValueError("--folds in SNP mode goes with --risk")
+    model = build_model(cfg, dm, sched, risk)
     if cfg.init_from:
         src = torch.load(cfg.init_from, map_location="cpu", weights_only=False)
         src_hp = (src.get("hyper_parameters") or {}).get("hp", {})
@@ -485,6 +517,7 @@ def run_training(cfg, trial=None, extra_callbacks=()):
               **({"blocks": blocks} if model.blocks else {}),
               "dataset_dir": os.path.abspath(dm.dir), "store_dir": os.path.abspath(dm.store_dir),
               "covariates": dm.cov_names, "resumed": bool(resume), "first_layer_cache_seconds": cache_seconds,
+              "risk_tables": {k: risk[k] for k in ("digest", "seconds")} if risk else None,
               "covariate_scaling": ({"mean": [float(v) for v in dm.cov_cm[0]], "sd": [float(v) for v in dm.cov_cs[0]]}
                                     if getattr(dm, "cov_cm", None) is not None else None),
               "snp_scaling": dm.snp_stats if dm.snp_mean is not None else "none",

@@ -23,6 +23,7 @@ from . import metrics as M
 from .blockencoder import BlockEncoder
 from .blocks import make_block
 from .losses import WideLoss
+from .riskalleles import Z_EDGES
 
 POOLS = ("atten", "mean", "last", "flat")
 WIDE_MODES = ("off", "on", "only")
@@ -242,9 +243,14 @@ class WideDeepGP(pl.LightningModule):
         if self.annot_dim:
             if annot is None or len(annot) != self.n_seq:
                 raise ValueError("this model uses annotation vectors: pass one [L_i, A] array per sequence")
-            self.annot_gain = nn.Linear(self.annot_dim, d)
-            self.annot_offset = nn.Linear(self.annot_dim, d)
-            for lin in (self.annot_gain, self.annot_offset):   # start as the un-annotated model
+            if hp.get("risk_annot"):                     # a weight per disease on the risk-allele inputs, computed from the vectors
+                self.risk_net = nn.Sequential(nn.Linear(self.annot_dim, 32), nn.GELU(), nn.Linear(32, self.n_labels))
+                start = [self.risk_net[-1]]
+            else:
+                self.annot_gain = nn.Linear(self.annot_dim, d)
+                self.annot_offset = nn.Linear(self.annot_dim, d)
+                start = [self.annot_gain, self.annot_offset]
+            for lin in start:                            # start as the un-annotated model
                 nn.init.zeros_(lin.weight)
                 nn.init.zeros_(lin.bias)
             for i, a in enumerate(annot):
@@ -259,6 +265,24 @@ class WideDeepGP(pl.LightningModule):
             elif hp["annot_digest"] != annotations_digest(annot):
                 raise ValueError("the annotation vectors given differ from the ones this model was trained with "
                                  "(has the annotation file been rewritten?)")
+
+        # risk-allele inputs (methods.md 4.13): each SNP's dosage times the sign of its effect on each disease, from the
+        # GWAS without the participant's fold (riskalleles.fold_tables); the tables are saved with the model
+        self.risk = bool(hp.get("risk"))
+        if hp.get("risk_annot") and not (self.risk and self.annot_dim):
+            raise ValueError("--risk_annot needs --risk and annotation vectors")
+        if self.risk:
+            if self.blocks or self.wide != "off" or hp["snp_embed"] != "cov" or int(hp["enc_in"]) != self.n_labels:
+                raise ValueError("risk-allele inputs belong to the SNP mode with --wide off, --snp_embed cov and one "
+                                 "input per label")
+            self.risk_off = np.concatenate([[0], np.cumsum([len(p) for p in pos])]).tolist()
+            shape = (int(hp["risk_folds"]), self.risk_off[-1], self.n_labels)
+            self.register_buffer("risk_sign", torch.zeros(shape, dtype=torch.int8))
+            if hp.get("risk_gain"):                      # a learned weight per SNP and disease, starting at the plain sign
+                self.risk_gain = nn.Parameter(torch.zeros(shape[1:]))
+            if hp.get("risk_z"):                         # a learned weight per strength of the fold GWAS's association
+                self.register_buffer("risk_bin", torch.zeros(shape, dtype=torch.int8))
+                self.risk_lut = nn.Parameter(torch.zeros(len(Z_EDGES) + 1))
 
         counts = hp["label_counts"]
         if self.grid:                                    # every grid point has the diseases' own constants
@@ -288,14 +312,31 @@ class WideDeepGP(pl.LightningModule):
         with the annotations' gain and offset on the value part."""
         emb = self.dataEmbed[i]
         v = emb.value_embedding(vocab_codes(x) if isinstance(emb, DataEmbeddingVocab) else x)
-        if self.annot_dim:
+        if self.annot_dim and not self.hp.get("risk_annot"):
             a = getattr(self, f"annot_{i}")
             v = v * (1.0 + self.annot_gain(a)) + self.annot_offset(a)
         return emb.dropout(v + emb.position_embedding(x))
 
-    def _encode(self, i, x):
+    def _risk_weights(self, i, fold):
+        """[B, L_i, labels]: each participant's weights on the dosages of sequence i, the signs of their fold times
+        one plus any learned weight (per SNP and disease, per GWAS strength, or computed from the annotations)."""
+        o, e = self.risk_off[i], self.risk_off[i + 1]
+        w = self.risk_sign[:, o:e].float()
+        g = [self.risk_gain[o:e]] if self.hp.get("risk_gain") else []
+        if self.hp.get("risk_z"):                        # index_select: its backward is a plain scatter-add, fast on a GPU
+            b = self.risk_bin[:, o:e]
+            g.append(self.risk_lut.index_select(0, b.reshape(-1).long()).view(b.shape))
+        if self.hp.get("risk_annot"):
+            g.append(self.risk_net(getattr(self, f"annot_{i}")))
+        if g:
+            w = w * (1.0 + sum(g))
+        return w[fold]
+
+    def _encode(self, i, x, fold=None):
         """One input sequence [B, L, 1] -> its pooled vector [B, d_model], in float32."""
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16 and x.is_cuda):
+            if self.risk:
+                x = x * self._risk_weights(i, fold)
             h = self._embed(i, x)
             residual = None
             for layer in self.encoders[i]:
@@ -307,8 +348,8 @@ class WideDeepGP(pl.LightningModule):
             return h[:, -1, :].float()
         return h.float().mean(dim=1)                     # in float32, finer than bf16 resolves (methods.md 6)
 
-    def _encode_anchored(self, i, x, anchor):
-        return self._encode(i, x) + 0.0 * anchor
+    def _encode_anchored(self, i, x, anchor, fold=None):
+        return self._encode(i, x, fold) + 0.0 * anchor
 
     def first_layer(self, x_all):
         """Blocks mode: a batch's inputs -> (its pooled block vectors [B, n_blocks, embed_dim], the inputs left: the
@@ -410,18 +451,20 @@ class WideDeepGP(pl.LightningModule):
         return (self.prs_lambda * sq).mean()
 
     def _deep_logits(self, x_all):
-        pooled = []
+        pooled, fold = [], None
+        if self.risk:                                    # the data module appends each participant's fold
+            fold, x_all = x_all[-1].long(), x_all[:-1]
         ckpt = self.grad_ckpt and self.training
         if ckpt and self.ckpt_reentrant:
             # the re-entrant checkpoint only carries gradients if one of its inputs requires them
             anchor = torch.zeros((), device=x_all[0].device, requires_grad=True)
         for i in range(self.n_seq):
             if not ckpt:
-                pooled.append(self._encode(i, x_all[i]))
+                pooled.append(self._encode(i, x_all[i], fold))
             elif self.ckpt_reentrant:
-                pooled.append(checkpoint(self._encode_anchored, i, x_all[i], anchor, use_reentrant=True))
+                pooled.append(checkpoint(self._encode_anchored, i, x_all[i], anchor, fold, use_reentrant=True))
             else:
-                pooled.append(checkpoint(self._encode, i, x_all[i], use_reentrant=False))
+                pooled.append(checkpoint(self._encode, i, x_all[i], fold, use_reentrant=False))
         with torch.autocast("cuda", enabled=False):
             if self.use_cov:
                 pooled.append(self.cov_norm(self.covariate_encoder(x_all[-1].float())))

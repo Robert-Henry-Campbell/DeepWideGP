@@ -7,6 +7,11 @@ removed on 16 November 2026 and are in git history at 784009f); what it showed
 about the model itself is summarised in section 4.9 and should be read before the model is
 trained at full size.*
 
+**Names, 29 November 2026 (Robert).** The final model of section 4.12 is **WideDeepGP-ridge**. The
+version that runs the published SNP-level encoders on the LD blocks (section 4.13) is
+**WideDeepGP-snp**. Wherever this document, or a methods or results document written before
+29 November 2026, says WideDeepGP, it means WideDeepGP-ridge.
+
 **Status, 22 November 2026: the final model.** Robert declared the model of section 4.12 the
 final WideDeepGP. It is an LD-block network (section 4.11) whose first layer is fixed, not
 learned:

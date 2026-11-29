@@ -1733,3 +1733,15 @@ SNPs; p < 0.001 only if 0.01 is the best. Plan: `~/.claude/plans/widedeepgp-snp.
 - **Not run when written:** any real-label training on a shorter list. The two trials are queued in
   `runs/widedeepgp_snp/chain.sh` and wait for a free GPU.
 
+## 2026-11-29 (15:20 UTC) — The SNP-list test waits for the best model (Robert); no code changed
+
+- Robert, 29 Nov: keep the design of the shorter SNP lists (`--snp_list`, `--risk_p`; the 13:45 entry), but do not run
+  it yet. It runs once the best WideDeepGP-snp is settled with respect to SNP-specific weights and annotations, to
+  find the best SNP count and parameter count for that model. The two trials were taken out of the queue of
+  `runs/widedeepgp_snp/chain.sh` at 15:18 UTC; nothing had started.
+- Each run is to be recorded with its selection settings, its SNP count and its parameter count. The plain model's
+  parameter count does not depend on the list (measured on the simulated runs: 1,413,861 with 157,279, 48,365 and
+  22,833 SNPs); a weight per SNP and disease adds 30 per SNP read.
+- `methods.md` 4.14 and 4.15 say so, with Kaplan et al. (2020) as the reason the relation is of wider interest; the
+  reference is added to the list.
+

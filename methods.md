@@ -1045,8 +1045,9 @@ participants.
 read from the SNPs, was scored on the tuning set for each way of selecting SNPs, at all five training sizes. With no p
 cut-off it was the best or tied for best at every size; a cut-off of p ≤ 0.001 lowered its mean AUROC by 0.009 to
 0.014. One SNP per LD cluster lowered it by 0.001 to 0.0025. That shows how much signal each list holds. It does not
-show whether a trained network detects it. The model takes every SNP for now and is being compared with itself on two
-shorter lists (section 4.15). The analysis is in `runs/risk_allele_selection/` of the umbrella repository.
+show whether a trained network detects it. The model takes every SNP for now. It will be compared with itself on
+shorter lists once its learned weights are settled (section 4.15). The analysis is in `runs/risk_allele_selection/`
+of the umbrella repository.
 
 **Learned weights on the inputs (under trial).** Each option multiplies the signs by one plus a learned term that
 starts at zero, so the model starts as the plain risk-allele model.
@@ -1082,7 +1083,9 @@ weights; peak memory is 21 to 24 GiB. One pass over the 215,872 participants is 
 
 ### 4.15 Shorter SNP lists for WideDeepGP-snp (29 November 2026)
 
-**What it is.** Two ways of giving WideDeepGP-snp fewer SNPs. The trained comparison of SNP lists uses them together.
+**What it is.** Two ways of giving WideDeepGP-snp fewer SNPs. The trained comparison of SNP lists will use them
+together. That comparison waits until the model's learned weights (section 4.14) are settled, so that the best SNP
+count and parameter count are found for the model that will be used (Robert, 29 November 2026).
 - **A list of SNPs to read (`--snp_list`).** A file marks the SNPs to read. Every LD block keeps its marked SNPs, in
   order. A block left without one is dropped, so the model has one encoder per remaining block. The list used is the
   label-free LD pruning at classic DeepGP's clumping parameters (r² 0.7 within 500 kb, on the LD reference panel,
@@ -1106,6 +1109,13 @@ scored from its checkpoint and the run's settings: the data are first cut down t
 
 **Expected sizes at the largest training size,** counted on the fold GWAS before any training: 574,507 SNPs at
 p < 0.05, 386,330 at p < 0.01 and 88,289 at p < 0.001.
+
+**Parameters.** A shorter list does not change the plain model's parameter count: every LD block has one encoder
+whatever its length (9,570,718 parameters with 431 LD blocks; fewer only if a cut-off empties a block). A weight per
+SNP and disease adds 30 parameters per SNP read. Every run records its SNP count and its parameter count
+(`config.json`: `n_snps`, `n_parameters`), so that performance can be related to both. In language models the loss
+depends on the number of parameters and only weakly on the network's shape (Kaplan et al., 2020); if genomic
+prediction behaves alike, the best sizes found here would guide other architectures.
 
 **Simulated check.** On the pilot's five simulated traits (40,000 training participants, 157,279 SNPs, of which the
 pruned list holds 72,600), both shorter lists learn. Mean tuning AUROC after 10,048, 20,096 and 30,144 participants:
@@ -1831,6 +1841,8 @@ themselves, and untracked files, are not saved) and the Python interpreter that 
   characteristic (ROC) curve. *Radiology* 1982;143:29–36.
 - Jamieson K, Talwalkar A. Non-stochastic best arm identification and hyperparameter
   optimization. *AISTATS* 2016.
+- Kaplan J, McCandlish S, Henighan T, et al. Scaling laws for neural language models.
+  arXiv:2001.08361, 2020.
 - Kelemen M, Xu Y, Jiang T, et al. Performance of deep-learning-based approaches to improve
   polygenic scores. *Nat Commun* 2025;16:5122.
 - Kish L. *Survey sampling*. New York: Wiley, 1965.

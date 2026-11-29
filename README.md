@@ -213,6 +213,7 @@ python main_multilabel.py ... --input_mode snps --partition <data>/reference/par
 python main_multilabel.py ... --input_mode snps --partition <data>/reference/partitions/prive431 \
     --folds <dataset dir>/blocks/folds.npz --risk --mixer bimamba1 --lr_schedule constant --warmup_steps 0 \
     --final_pool atten --d_model 32 --e_layers 1 --n_heads 4 --precision bf16 --tune_trials 0
+# on a shorter SNP list (methods.md 4.15): add --snp_list <data>/reference/snp_lists/<list>.npz --risk_p 0.05
 tensorboard --logdir runs/
 
 # three-minute check of the SNP-token mode on six synthetic traits (generated on first use)
@@ -226,6 +227,8 @@ CUDA_VISIBLE_DEVICES=<gpu> bash scripts/multilabel_synthetic.sh
 | `--partition` | a `partition.npz` or its folder (`data/reference/partitions/prive431`, `ldsplit2000`, `ldsplit5000`), checked against the store's chromosomes, variant counts and variant IDs; `uniform:<k>` (k SNPs per block) for tests. Blocks mode: the blocks the table is pooled by. SNP mode: one input sequence per LD block instead of per chromosome (methods.md 4.13; not with a store.json `"snps"` list) | none (required in blocks mode) |
 | `--risk` | SNP mode, with `--folds`: one input per SNP and label, the dosage times the sign of its effect in a quick GWAS of the training participants outside the participant's fold; the GWAS runs when the run starts and only the signs are kept, in the checkpoint (methods.md 4.14) | off |
 | `--risk_gain`, `--risk_z`, `--risk_annot <npz>` | with `--risk`, a learned weight on those inputs that starts at 1: per SNP and label; per strength of the fold GWAS's association; or computed by a small network from per-SNP annotation vectors (`chr<c>`: one row per SNP) | off |
+| `--risk_p <p>` | with `--risk` and `--partition`: a SNP's input for a label is kept where its p value for that label in the fold GWAS is below `p`, and is zero otherwise; a SNP left without an input in every fold is not read. The SNPs read are saved in the checkpoint (methods.md 4.15) | off |
+| `--snp_list <npz>` | SNP mode with `--partition`: one bool array per chromosome (`chr<c>`) marking the SNPs to read; each LD block keeps its marked SNPs and a block left empty is dropped | all SNPs |
 | `--mixer` | `bimamba1` (the published block), `transformer` (a pre-norm `nn.TransformerEncoderLayer`, feed-forward width 4d, GELU) or `mamba3` (needs `scripts/setup_mamba3_env.sh`) | `bimamba1` |
 | `--snp_code` | blocks mode: `dosage` (one vector per SNP times its standardised dosage) or `genotype` (three vectors per SNP, for 0, 1 and 2 copies, interpolated; reads raw dosages) | `dosage` |
 | `--embed_dim` | blocks mode: width of the per-SNP table (d_e) | 16 |

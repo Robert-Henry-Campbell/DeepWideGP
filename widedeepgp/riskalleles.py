@@ -3,6 +3,7 @@ Every SNP gets, for every disease, the sign of its effect among the training par
 participant's dosages are multiplied by the signs of their own fold, which never saw them."""
 import hashlib
 import time
+from statistics import NormalDist
 
 import numpy as np
 import torch
@@ -51,12 +52,17 @@ def fold_sums(dm, device):
     return T.cpu().numpy(), S.cpu().numpy()
 
 
-def fold_tables(dm, device, with_bins=False):
+def fold_tables(dm, device, with_bins=False, p=None):
     """The risk-allele tables of a run: {"sign": int8 [K, M, labels] (the sign of each SNP's effect on each label in
     the GWAS without fold k; 0 for a SNP without variation), "bins": int8 [K, M, labels] or None (the |z| bin of the
-    same test, for --risk_z), "digest", "seconds"}. No GWAS statistic is written anywhere."""
+    same test, for --risk_z), "keep": None, "digest", "seconds"}. With ``p`` (--risk_p) a sign stays only where that
+    test's p value is below it, "keep" (bool, one per SNP read) marks the SNPs with a sign left in some fold, and the
+    tables hold those SNPs alone. No GWAS statistic is written anywhere."""
     if not dm.folds:
         raise ValueError("risk-allele inputs need --folds: each participant's signs come from a GWAS without their fold")
+    if p is not None and not 0 < p <= 1:
+        raise ValueError("--risk_p is a p value: above 0, at most 1")
+    cut = NormalDist().inv_cdf(1 - p / 2) if p else 0.0          # |z| above it: p below the cut-off
     t0 = time.time()
     sp = dm.splits["train"]
     y = np.asarray(sp["y"], dtype=np.float64)
@@ -69,10 +75,16 @@ def fold_tables(dm, device, with_bins=False):
     bins = np.zeros_like(sign) if with_bins else None
     for f in range(dm.n_folds):
         z = zscores(Tall - T[f], Sall - S[f], y, cov, folds != f)
-        sign[f] = np.sign(z).astype(np.int8)
+        sign[f] = (np.sign(z) * (np.abs(z) > cut)).astype(np.int8)
         if with_bins:
             bins[f] = np.digitize(np.abs(z), Z_EDGES).astype(np.int8)
+    keep = None
+    if p:
+        keep = (sign != 0).any(axis=(0, 2))
+        sign, bins = sign[:, keep], bins[:, keep] if with_bins else None
     h = hashlib.sha256(sign.tobytes())
     if with_bins:
         h.update(bins.tobytes())
-    return {"sign": sign, "bins": bins, "digest": h.hexdigest()[:16], "seconds": round(time.time() - t0, 1)}
+    if p:
+        h.update(keep.tobytes())
+    return {"sign": sign, "bins": bins, "keep": keep, "digest": h.hexdigest()[:16], "seconds": round(time.time() - t0, 1)}

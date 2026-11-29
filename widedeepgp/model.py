@@ -278,6 +278,8 @@ class WideDeepGP(pl.LightningModule):
             self.risk_off = np.concatenate([[0], np.cumsum([len(p) for p in pos])]).tolist()
             shape = (int(hp["risk_folds"]), self.risk_off[-1], self.n_labels)
             self.register_buffer("risk_sign", torch.zeros(shape, dtype=torch.int8))
+            if hp.get("risk_p"):                         # the SNPs the cut-off left, as LDBlockData.snp_index gives them
+                self.register_buffer("risk_snps", torch.zeros(shape[1], dtype=torch.int64))
             if hp.get("risk_gain"):                      # a learned weight per SNP and disease, starting at the plain sign
                 self.risk_gain = nn.Parameter(torch.zeros(shape[1:]))
             if hp.get("risk_z"):                         # a learned weight per strength of the fold GWAS's association

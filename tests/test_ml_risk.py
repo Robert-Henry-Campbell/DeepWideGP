@@ -1,9 +1,12 @@
 """Risk-allele inputs of the SNP mode (methods.md 4.13): the quick GWAS per fold against a direct calculation, a
 fold's table never moving with its own participants' labels, each participant's inputs carrying their fold's signs,
-the learned weights starting as the plain signs, the tables travelling with the model, and the refusals. The
-encoders run on a GPU only, so the tests that call the model skip without one.
+the learned weights starting as the plain signs, the tables travelling with the model, and the refusals; and the
+shorter SNP lists (methods.md 4.15): a p cut-off on the signs, a list of SNPs to read, and both travelling with the
+model. The encoders run on a GPU only, so the tests that call the model skip without one.
     CUDA_VISIBLE_DEVICES=<gpu> python -m pytest tests/test_ml_risk.py -q
 """
+from statistics import NormalDist
+
 import numpy as np
 import pytest
 import pytorch_lightning as pl
@@ -210,3 +213,169 @@ def test_refusals(data_dir, folds, tmp_path):
     torch.save({"hyper_parameters": {"hp": {**hp, "risk_digest": "other"}}}, ckpt)
     with pytest.raises(ValueError, match="risk-allele tables"):
         check_resume_tables(ckpt, {**hp, "risk_digest": "this"})
+
+
+# ---- shorter SNP lists: a p cut-off on the signs (--risk_p) and a list of SNPs to read (--snp_list)
+
+def _laid_back(t, m):
+    """A cut-off run's signs over all ``m`` SNPs read before the cut-off: zero for the SNPs it dropped."""
+    out = np.zeros((t["sign"].shape[0], m, t["sign"].shape[2]), np.int8)
+    out[:, t["keep"]] = t["sign"]
+    return out
+
+
+def test_a_cut_off_keeps_a_sign_only_where_p_is_below_it(data_dir, folds):
+    from widedeepgp.riskalleles import fold_tables
+    from widedeepgp.train import build_data
+    dm = build_data(_cfg(data_dir, folds))
+    X, fold = _train_matrix(dm)
+    sp = dm.splits["train"]
+    y, cov = np.asarray(sp["y"], float), np.asarray(sp["cov"], float)
+    plain = fold_tables(dm, "cpu")
+    assert plain["keep"] is None
+    for p in (0.05, 0.3):
+        t = fold_tables(dm, "cpu", with_bins=True, p=p)
+        edge = NormalDist().inv_cdf(1 - p / 2)                           # 1.96 for p = 0.05
+        full, passing = _laid_back(t, X.shape[1]), 0
+        for f in range(K):
+            z = _direct_z(X, y, cov, fold != f)
+            clear = np.abs(np.abs(z) - edge) > 1e-6                      # a z at rounding distance from the cut-off may fall either side
+            assert (full[f][clear] == (np.sign(z) * (np.abs(z) > edge))[clear]).all()
+            passing += int((np.abs(z) > edge).sum())
+        assert 0 < passing < full.size                                   # the cut-off bites, and leaves something
+        assert t["keep"].shape == (X.shape[1],) and (t["keep"] == (full != 0).any(axis=(0, 2))).all()
+        assert t["sign"].shape == t["bins"].shape == (K, int(t["keep"].sum()), y.shape[1])
+        assert (np.abs(t["sign"]).max(axis=(0, 2)) == 1).all()           # every SNP left has an input in some fold
+        assert t["digest"] != plain["digest"]
+    assert abs(NormalDist().inv_cdf(1 - 0.05 / 2) - 1.959964) < 1e-6
+    whole = fold_tables(dm, "cpu", p=1.0)                                # p < 1: every sign stays
+    assert (_laid_back(whole, X.shape[1]) == plain["sign"]).all()
+    assert fold_tables(dm, "cpu", p=0.05)["digest"] != fold_tables(dm, "cpu", p=0.3)["digest"]
+    for bad in (0.0, 1.5, -0.1):
+        with pytest.raises(ValueError, match="risk_p"):
+            fold_tables(dm, "cpu", p=bad)
+
+
+def test_with_a_cut_off_a_folds_table_still_does_not_move_with_its_own_participants_labels(data_dir, folds):
+    from widedeepgp.riskalleles import fold_tables
+    from widedeepgp.train import build_data
+    dm = build_data(_cfg(data_dir, folds))
+    m = sum(dm.seq_len)
+    before = _laid_back(fold_tables(dm, "cpu", p=0.05), m)
+    y = dm.splits["train"]["y"]
+    mine = np.arange(len(y)) % K == 0
+    y[mine] = 1.0 - y[mine]                                              # every label of fold 0's participants flipped
+    after = _laid_back(fold_tables(dm, "cpu", p=0.05), m)
+    assert (before[0] == after[0]).all()                                 # which SNPs they read and with what sign: untouched
+    assert all((before[f] != after[f]).any() for f in range(1, K))
+
+
+def test_restrict_reads_the_flagged_snps_of_each_ld_block(data_dir, folds):
+    from widedeepgp.train import build_data
+    dm = build_data(_cfg(data_dir, folds, partition="uniform:6"))
+    X, _ = _train_matrix(dm)
+    m, blocks = X.shape[1], list(dm.seq_len)
+    assert dm.select is None and (dm.snp_index() == np.arange(m)).all()
+    rng = np.random.default_rng(5)
+    keep = rng.random(m) < 0.6
+    keep[sum(blocks[:2]):sum(blocks[:3])] = False                        # the third LD block loses every SNP
+    dm.restrict(keep)
+    assert np.array_equal(_train_matrix(dm)[0], X[:, keep])              # the same standardised dosages, in order
+    want = [int(b.sum()) for b in np.split(keep, np.cumsum(blocks)[:-1])]
+    assert want[2] == 0 and dm.seq_len == [n for n in want if n] and len(dm.seq_len) == len(blocks) - want.count(0)
+    assert len(dm.pos_chr) == len(dm.seq_len) and all((q == np.arange(n)).all() for q, n in zip(dm.pos_chr, dm.seq_len))
+    assert (dm.snp_index() == np.flatnonzero(keep)).all()
+    again = rng.random(int(keep.sum())) < 0.5                            # a second list is taken among the SNPs left
+    dm.restrict(again)
+    assert np.array_equal(_train_matrix(dm)[0], X[:, keep][:, again])
+    assert (dm.snp_index() == np.flatnonzero(keep)[again]).all() and sum(dm.seq_len) == int(again.sum())
+    val = dm._dataset({k: v[:8] for k, v in dm.splits["val"].items()})   # every split is read the same way
+    assert dm.decode_batch(val[list(range(8))])[0][0].shape[1] == dm.seq_len[0]
+    for bad in (np.ones(m, bool), np.zeros(int(again.sum()), bool)):     # a flag per SNP now read; one SNP at least
+        with pytest.raises(ValueError, match="restrict"):
+            dm.restrict(bad)
+
+
+def test_a_sequence_left_without_snps_gives_no_block(data_dir, folds):
+    from widedeepgp.train import build_data
+    dm = build_data(_cfg(data_dir, folds, partition="uniform:6"))
+    if len(dm.cuts) < 2:
+        pytest.skip("the dataset has one input sequence")
+    X, _ = _train_matrix(dm)
+    first, blocks = sum(dm.cuts[0]), list(dm.seq_len)
+    dm.restrict(np.arange(X.shape[1]) >= first)
+    assert dm.cuts[0] == [] and dm.seq_len == blocks[len(blocks) - len(dm.seq_len):]
+    assert np.array_equal(_train_matrix(dm)[0], X[:, first:]) and (dm.snp_index() == np.arange(first, X.shape[1])).all()
+
+
+def _list_file(dm, path, share, seed):
+    """A --snp_list file marking about ``share`` of every chromosome's SNPs; also the flags in the order dm reads SNPs."""
+    rng = np.random.default_rng(seed)
+    lists = {f"chr{c}": rng.random(dm.store.n_variants(c)) < share for c in dm.store.chroms}
+    np.savez(path, **lists)
+    return np.concatenate([lists[f"chr{c}"][v0:v1] for seq in dm.regions for c, v0, v1 in seq])
+
+
+def test_a_snp_list_file_marks_the_snps_read(data_dir, folds, tmp_path):
+    from widedeepgp.train import build_data
+    dm = build_data(_cfg(data_dir, folds, partition="uniform:6"))
+    X, _ = _train_matrix(dm)
+    path = str(tmp_path / "list.npz")
+    keep = _list_file(dm, path, 0.5, seed=6)
+    listed = build_data(_cfg(data_dir, folds, partition="uniform:6", snp_list=path))
+    assert 0 < keep.sum() < len(keep) and np.array_equal(_train_matrix(listed)[0], X[:, keep])
+    assert (listed.snp_index() == np.flatnonzero(keep)).all()
+    with pytest.raises(ValueError, match="snp_list"):                    # no LD blocks to keep the SNPs of
+        build_data(_cfg(data_dir, folds, partition=None, snp_list=path))
+    np.savez(path, **{f"chr{c}": np.ones(dm.store.n_variants(c) + 1, bool) for c in dm.store.chroms})
+    with pytest.raises(ValueError, match="snp_list"):                    # not one entry per SNP of the chromosome
+        build_data(_cfg(data_dir, folds, partition="uniform:6", snp_list=path))
+
+
+def test_annotation_vectors_follow_the_snps_read(data_dir, folds, tmp_path):
+    from widedeepgp.train import build_data, load_annotations
+    dm = build_data(_cfg(data_dir, folds, partition="uniform:6"))
+    m = sum(dm.seq_len)
+    raw, at = {c: np.zeros((dm.store.n_variants(c), 1), np.float32) for c in dm.store.chroms}, 0
+    for seq in dm.regions:                                               # each SNP's vector: its place in the order dm reads SNPs
+        for c, v0, v1 in seq:
+            raw[c][v0:v1, 0] = np.arange(at, at + v1 - v0)
+            at += v1 - v0
+    path = str(tmp_path / "annot.npz")
+    np.savez(path, names=np.array(["place"]), **{f"chr{c}": a for c, a in raw.items()})
+    keep = np.random.default_rng(7).random(m) < 0.5
+    dm.restrict(keep)
+    annot, names = load_annotations(dm, path)
+    place = np.flatnonzero(keep).astype(np.float64)
+    assert names == ["place"] and [len(a) for a in annot] == dm.seq_len
+    assert np.allclose(np.concatenate(annot)[:, 0], (place - place.mean()) / place.std(), atol=1e-5)
+
+
+def test_a_cut_off_s_snps_travel_with_the_model(data_dir, folds, tmp_path):
+    from widedeepgp.riskalleles import fold_tables
+    from widedeepgp.train import build_data, build_model, load_model
+    cfg = _cfg(data_dir, folds, risk_p=0.02)
+    dm = build_data(cfg)
+    m = sum(dm.seq_len)
+    risk = fold_tables(dm, "cpu", p=cfg.risk_p)
+    dm.restrict(risk["keep"])
+    model = build_model(cfg, dm, risk=risk)
+    kept = np.flatnonzero(risk["keep"])
+    assert 0 < len(kept) < m and model.hp["risk_p"] == 0.02 and model.hp["seq_len"] == dm.seq_len
+    assert (model.risk_snps.numpy() == kept).all() and tuple(model.risk_sign.shape) == (K, len(kept), 6)
+    assert (model.risk_sign.numpy() == risk["sign"]).all() and (model.risk_sign == 0).any()
+    path = str(tmp_path / "snapshot.ckpt")
+    torch.save(model.snapshot(3), path)
+    fresh = build_data(cfg)                                              # as a scorer builds it: every SNP of the partition
+    loaded, _ = load_model(path, fresh)
+    assert fresh.seq_len == dm.seq_len and (fresh.snp_index() == kept).all() and torch.equal(loaded.risk_sign, model.risk_sign)
+    again, _ = load_model(path, fresh)                                   # the same data module, already cut down: unchanged
+    assert fresh.seq_len == dm.seq_len and torch.equal(again.risk_snps, model.risk_snps)
+    other = build_data(cfg)                                              # a dataset that does not read one of the model's SNPs
+    missing = np.ones(m, bool)
+    missing[kept[0]] = False
+    other.restrict(missing)
+    with pytest.raises(ValueError, match="not all of its SNPs"):
+        load_model(path, other)
+    plain = _model(data_dir, folds)[0]                                   # without a cut-off the model carries no list
+    assert "risk_snps" not in plain.state_dict() and plain.hp["risk_p"] is None

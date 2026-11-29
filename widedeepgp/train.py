@@ -41,12 +41,19 @@ def build_data(cfg):
                                 "disk-backed datasets only (genostore/README.md)")
     if getattr(cfg, "input_mode", "snps") == "snps" and getattr(cfg, "partition", None):
         return LDBlockData(cfg)
+    if getattr(cfg, "snp_list", None):
+        raise ValueError("--snp_list belongs to --input_mode snps with --partition")
     return SNPStoreDataModule(cfg)
 
 
 def block_lengths(partition):
     """Per input sequence, the SNP counts of its LD blocks in order (load_partition's blocks are contiguous runs)."""
     return [np.unique(a, return_counts=True)[1].tolist() for a in partition["ids"]]
+
+
+def cut(a, lengths):
+    """An array of a sequence's SNPs, cut into its LD blocks; none for a sequence without SNPs."""
+    return np.split(a, np.cumsum(lengths)[:-1]) if lengths else []
 
 
 class LDBlockData(SNPStoreDataModule):
@@ -60,16 +67,49 @@ class LDBlockData(SNPStoreDataModule):
                 raise ValueError('--partition in SNP mode (one sequence per LD block) does not take a store.json "snps" list')
         super().__init__(cfg)
         self.cuts = block_lengths(load_partition(cfg.partition, self.store, self.regions))
+        self._cut()
+        if getattr(cfg, "snp_list", None):               # --snp_list: only the marked SNPs of every LD block
+            z = np.load(cfg.snp_list)
+            if any(z[f"chr{c}"].shape != (self.store.n_variants(c),) for seq in self.regions for c, _, _ in seq):
+                raise ValueError(f"--snp_list {cfg.snp_list}: a list does not have one entry per SNP of its chromosome")
+            self.restrict(np.concatenate([np.asarray(z[f"chr{c}"][v0:v1], dtype=bool) for seq in self.regions for c, v0, v1 in seq]))
+
+    def _cut(self):
+        """The model's sequences, one per LD block, from the cuts."""
         self.seq_len = [n for c in self.cuts for n in c]
         if self.pos_mode == "pos":                       # base-pair positions, cut by block
-            self.pos_chr = [b for p, c in zip(self.pos_chr, self.cuts) for b in np.split(p, np.cumsum(c)[:-1])]
+            kept = self.select or [slice(None)] * len(self.regions)
+            self.pos_chr = [b for seq, i, c in zip(self.regions, kept, self.cuts) for b in cut(self._positions(seq)[i], c)]
         else:                                            # the index along each sequence, as published: here the block
             self.pos_chr = [np.arange(n) for n in self.seq_len]
+
+    def restrict(self, keep):
+        """Read only the SNPs flagged in ``keep`` (one bool per SNP now read, in order). Every LD block keeps its
+        flagged SNPs, and a block left without one goes."""
+        keep = np.asarray(keep, dtype=bool)
+        if keep.shape != (sum(self.seq_len),) or not keep.any():
+            raise ValueError("restrict takes one flag per SNP now read, and keeps at least one SNP")
+        flags = np.split(keep, np.cumsum([sum(c) for c in self.cuts])[:-1])
+        now = self.select or [np.arange(len(f)) for f in flags]
+        self.select = [i[f] for i, f in zip(now, flags)]
+        self.sign = [np.ones(len(i), dtype=np.float32) for i in self.select]
+        if self.snp_mean is not None:
+            self.snp_mean = [a[f] for a, f in zip(self.snp_mean, flags)]
+            self.snp_inv_std = [a[f] for a, f in zip(self.snp_inv_std, flags)]
+        self.cuts = [[n for n in (int(b.sum()) for b in cut(f, c)) if n] for f, c in zip(flags, self.cuts)]
+        self._cut()
+        self._dev, self._sel = {}, {}                    # the per-device copies of the scaling and the selection
+
+    def snp_index(self):
+        """The SNPs read, as indices into the dataset's sequences laid end to end."""
+        full = [sum(v1 - v0 for _, v0, v1 in seq) for seq in self.regions]
+        kept = self.select or [np.arange(n) for n in full]
+        return np.concatenate([i + o for i, o in zip(kept, np.concatenate([[0], np.cumsum(full)[:-1]]))]).astype(np.int64)
 
     def decode_batch(self, batch):
         x_all, *rest = super().decode_batch(batch)
         k = len(self.cuts)
-        return ([b for x, c in zip(x_all[:k], self.cuts) for b in torch.split(x, c, dim=1)] + x_all[k:], *rest)
+        return ([b for x, c in zip(x_all[:k], self.cuts) if c for b in torch.split(x, c, dim=1)] + x_all[k:], *rest)
 
 
 def train_labels(dm):
@@ -85,13 +125,15 @@ def load_annotations(dm, path=None):
         if any(z[f"chr{c}"].shape[0] != dm.store.n_variants(c) for seq in dm.regions for c, _, _ in seq):
             raise ValueError(f"{path}: an annotation array does not have one row per SNP of its chromosome")
         annot = [np.concatenate([np.asarray(z[f"chr{c}"][v0:v1], dtype=np.float32) for c, v0, v1 in seq]) for seq in dm.regions]
+        if dm.select is not None:                        # a SNP list: the vectors of the SNPs read
+            annot = [a[i] for a, i in zip(annot, dm.select)]
         names = [str(n) for n in z["names"]] if "names" in z.files else [f"a{i}" for i in range(annot[0].shape[1])]
     else:
         annot, names = dm.annotations()
     if annot is None:
         raise ValueError("--annot was given but the dataset's store.json names no annotations")
     if hasattr(dm, "cuts"):                              # one input sequence per LD block
-        annot = [b for a, c in zip(annot, dm.cuts) for b in np.split(a, np.cumsum(c)[:-1])]
+        annot = [b for a, c in zip(annot, dm.cuts) for b in cut(a, c)]
     allv = np.concatenate(annot, axis=0).astype(np.float64)
     mean, sd = allv.mean(0), allv.std(0)
     sd = np.where(sd > 0, sd, 1.0)
@@ -127,7 +169,7 @@ def model_hparams(cfg, dm, sched=None, annot_names=None, annot=None, risk=None):
         "enc_in": len(names) if risk_on else int(cfg.enc_in), "n_heads": int(cfg.n_heads), "n_fcn": int(cfg.n_fcn),
         "risk": risk_on, "risk_folds": int(dm.n_folds) if risk_on else 0, "risk_gain": bool(getattr(cfg, "risk_gain", False)),
         "risk_z": bool(getattr(cfg, "risk_z", False)), "risk_annot": getattr(cfg, "risk_annot", None) or None,
-        "risk_digest": risk["digest"] if risk else None,
+        "risk_digest": risk["digest"] if risk else None, "risk_p": float(cfg.risk_p) if risk_on and getattr(cfg, "risk_p", None) else None,
         "snp_embed": cfg.snp_embed, "final_pool": cfg.final_pool, "bi_direct": bool(cfg.bi_direct),
         "mixer": cfg.mixer, "m3_d_state": cfg.m3_d_state, "head_hidden": int(cfg.head_hidden),
         "use_cov": bool(cfg.use_cov) and dm.data_mode == "snps_covs", "n_cov": int(dm.n_cov),
@@ -206,6 +248,8 @@ def build_model(cfg, dm, sched=None, risk=None):
         model.risk_sign.copy_(torch.from_numpy(risk["sign"]))
         if risk["bins"] is not None:
             model.risk_bin.copy_(torch.from_numpy(risk["bins"]))
+        if risk["keep"] is not None:                     # the SNPs the cut-off left: a later load_model reads only those
+            model.risk_snps.copy_(torch.from_numpy(dm.snp_index()))
     return model
 
 
@@ -213,6 +257,12 @@ def load_model(path, dm, device="cpu"):
     """Rebuild a model from a snapshot or checkpoint written by a run, for the dataset ``dm``."""
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     hp = ckpt["hyper_parameters"]["hp"]
+    if hp.get("risk_p"):                                 # read the SNPs its cut-off left (a no-op once dm reads those)
+        want = ckpt["state_dict"]["risk_snps"].numpy()
+        keep = np.isin(dm.snp_index(), want)
+        if keep.sum() != len(want):
+            raise ValueError(f"{path}: not all of its SNPs are among those the dataset reads (another --snp_list?)")
+        dm.restrict(keep)
     annot = load_annotations(dm, hp.get("risk_annot"))[0] if hp.get("annot_dim") else None
     model = WideDeepGP(hp, dm.pos_chr, annot, dm.partition)
     model.on_load_checkpoint(ckpt)
@@ -461,8 +511,16 @@ def run_training(cfg, trial=None, extra_callbacks=()):
     if getattr(cfg, "risk", False):                      # the quick GWAS per fold, on the fly: its statistics are not kept
         if not snp_mode:
             raise ValueError("--risk belongs to --input_mode snps")
-        risk = riskalleles.fold_tables(dm, "cuda" if torch.cuda.is_available() else "cpu", bool(getattr(cfg, "risk_z", False)))
+        risk = riskalleles.fold_tables(dm, "cuda" if torch.cuda.is_available() else "cpu", bool(getattr(cfg, "risk_z", False)),
+                                       getattr(cfg, "risk_p", None))
         print(f"risk-allele tables from the fold GWAS ({risk['seconds']:.0f} s, digest {risk['digest']})", flush=True)
+        if risk["keep"] is not None:                     # --risk_p: the SNPs with an input left in some fold
+            if not isinstance(dm, LDBlockData):
+                raise ValueError("--risk_p needs --partition (one sequence per LD block)")
+            print(f"p < {cfg.risk_p:g}: {int(risk['keep'].sum())} of {len(risk['keep'])} SNPs keep an input", flush=True)
+            dm.restrict(risk["keep"])
+    elif getattr(cfg, "risk_p", None):
+        raise ValueError("--risk_p goes with --risk")
     elif snp_mode and dm.folds:
         raise ValueError("--folds in SNP mode goes with --risk")
     model = build_model(cfg, dm, sched, risk)

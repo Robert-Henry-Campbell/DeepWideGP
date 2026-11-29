@@ -1041,11 +1041,12 @@ participants.
   participants. Choosing the signs from all participants would let the network read training labels off its inputs.
 - **What is kept.** Only the signs, saved with the model so that it can be scored later. No GWAS statistic is stored.
 
-**No SNP selection (Robert, 29 November 2026).** A count of risk alleles, which is close to what these encoders read
-from the SNPs, was scored on the tuning set for each way of selecting SNPs, at all five training sizes. With no p
+**SNP list (under test; Robert, 29 November 2026).** A count of risk alleles, which is close to what these encoders
+read from the SNPs, was scored on the tuning set for each way of selecting SNPs, at all five training sizes. With no p
 cut-off it was the best or tied for best at every size; a cut-off of p ≤ 0.001 lowered its mean AUROC by 0.009 to
-0.014. One SNP per LD cluster lowered it by 0.001 to 0.0025. So the model takes every SNP, with no clumping and no
-thresholding. The analysis is in `runs/risk_allele_selection/` of the umbrella repository.
+0.014. One SNP per LD cluster lowered it by 0.001 to 0.0025. That shows how much signal each list holds. It does not
+show whether a trained network detects it. The model takes every SNP for now and is being compared with itself on two
+shorter lists (section 4.15). The analysis is in `runs/risk_allele_selection/` of the umbrella repository.
 
 **Learned weights on the inputs (under trial).** Each option multiplies the signs by one plus a learned term that
 starts at zero, so the model starts as the plain risk-allele model.
@@ -1059,8 +1060,8 @@ starts at zero, so the model starts as the plain risk-allele model.
   - two subsets of the functional annotations (allele frequency and LD; coding and regulatory);
   - the functional annotations and the cell types together.
 
-An option is added to the model if its mean tuning AUROC is even nominally above the baseline's at equal training
-(Robert, 29 November 2026); no significance test is applied. The trials run at the largest training size and are
+An option is added to the model if its best mean tuning AUROC is even nominally above the baseline's, each trained
+to completion (Robert, 29 November 2026); no significance test is applied. The trials run at the largest training size and are
 reported in `runs/widedeepgp_snp/` of the umbrella repository.
 
 **Simulated check.** On the pilot's five simulated traits (40,000 training participants; best linear score 0.79),
@@ -1078,6 +1079,45 @@ weights; peak memory is 21 to 24 GiB. One pass over the 215,872 participants is 
 - that every learned weight starts as the plain signs and trains;
 - that a run re-scores to its record from its checkpoint alone and resumes, with both mixers;
 - that a resume is refused when the fold GWAS gives other tables.
+
+### 4.15 Shorter SNP lists for WideDeepGP-snp (29 November 2026)
+
+**What it is.** Two ways of giving WideDeepGP-snp fewer SNPs. The trained comparison of SNP lists uses them together.
+- **A list of SNPs to read (`--snp_list`).** A file marks the SNPs to read. Every LD block keeps its marked SNPs, in
+  order. A block left without one is dropped, so the model has one encoder per remaining block. The list used is the
+  label-free LD pruning at classic DeepGP's clumping parameters (r² 0.7 within 500 kb, on the LD reference panel,
+  with no GWAS): 581,385 of the 1,258,200 SNPs.
+- **A p cut-off on the inputs (`--risk_p`).** A SNP's input for a disease is its risk-allele dosage where the fold
+  GWAS's p value for that disease is below the cut-off, and zero otherwise. A SNP with no input left for any disease
+  in any of the five folds is not read at all.
+
+**Why zero and not removal.** A SNP that passes for one disease stays for that disease, so the other diseases see a
+zero there. This is clump-and-threshold for 30 diseases at once. For a single disease it comes down to reading only
+the SNPs that pass.
+
+**No label leak.** The cut-off is applied to the GWAS without the participant's fold. Which of a participant's SNPs
+carry an input, and with what sign, therefore never depends on their own diagnosis. The model reads the union of the
+five folds' SNPs; a SNP that passes only in other folds' GWAS is a zero for that participant. Choosing the SNPs with
+a GWAS of all participants and only the signs by fold would leak as much as choosing both from all participants
+(`runs/risk_allele_selection/`).
+
+**What is kept.** The signs, with their zeros, and the list of SNPs read are saved with the model. A saved model is
+scored from its checkpoint and the run's settings: the data are first cut down to the model's SNPs.
+
+**Expected sizes at the largest training size,** counted on the fold GWAS before any training: 574,507 SNPs at
+p < 0.05, 386,330 at p < 0.01 and 88,289 at p < 0.001.
+
+**Tests.** `tests/test_ml_risk.py` (7 more) and `tests/test_ml_risk_gpu.py` (2 more) check:
+- the cut-off against a direct calculation: a sign stays only where |z| is above the cut-off's value, and the SNPs
+  left are those with a sign in some fold;
+- that a participant's own fold table still does not change when their fold's labels are flipped;
+- that a list reads the same standardised dosages as before, in order and block by block, that empty blocks and
+  empty chromosomes are dropped, and that a second list is taken among the SNPs left;
+- that annotation vectors follow the SNPs read;
+- that the model's SNPs travel with it: a fresh data set is cut down on loading, loading twice changes nothing, and
+  a data set lacking one of the model's SNPs is refused;
+- that a run with a list and a cut-off re-scores to its record from its checkpoint alone and resumes, with both
+  mixers, and that a resume with another cut-off is refused.
 
 ## 5. Training objective
 

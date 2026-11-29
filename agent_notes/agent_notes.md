@@ -1698,3 +1698,32 @@ better. Plan: `~/.claude/plans/widedeepgp-snp.md`. Evidence behind the decisions
 - **Measured at the top rung's shape** (431 LD blocks, 1,258,200 SNPs, Mamba, batch 16, bf16, a free GPU): signs only
   1.90 s a step and 21.4 GiB; a weight per SNP and label 2.31 s, 22.6 GiB, 47.3M weights; the |z| lookup 2.35 s after
   replacing advanced indexing by `index_select` (13.6 s before: its backward sorted 189M indices).
+
+## 2026-11-29 (13:45 UTC) — Shorter SNP lists for WideDeepGP-snp: `--snp_list` and `--risk_p` (Robert, 29 Nov 2026)
+
+Robert, 29 Nov: "more SNPs is always better" had been measured on a count of risk alleles, not on a trained model. He
+asked for WideDeepGP-snp to be trained on LD-pruned SNPs (classic DeepGP's clumping parameters, without the
+thresholding) with a risk-allele input only for the diseases with p < 0.05, and the same with p < 0.01, against all
+SNPs; p < 0.001 only if 0.01 is the best. Plan: `~/.claude/plans/widedeepgp-snp.md`, section "SNP-list tests".
+
+- **`widedeepgp/train.py`.** `LDBlockData.restrict(keep)` reads only the flagged SNPs: it reuses the parent's
+  `select` (indices per sequence, applied to the encoded genotypes before scaling), shortens the LD blocks and drops
+  the empty ones. `--snp_list <npz>` applies a list when the data module is built. `snp_index()` gives the SNPs read
+  as indices over the dataset's sequences. `load_annotations` follows the SNPs read. `load_model` cuts the data
+  module down to the SNPs saved in a cut-off model, and refuses a data module that lacks one. `--snp_list` without
+  `--partition`, and `--risk_p` without `--risk`, are refused.
+- **`widedeepgp/riskalleles.py`.** `fold_tables(..., p)` keeps a sign only where |z| is above the cut-off's value,
+  returns `keep` (the SNPs with a sign left in some fold) and the tables of those SNPs alone, and puts `keep` in the
+  digest. Without `p` the tables and the digest are as before.
+- **`widedeepgp/model.py`.** With `hp["risk_p"]`, a buffer `risk_snps` holds the SNPs read, so a checkpoint can be
+  scored without repeating the GWAS. Older checkpoints have no `risk_p` and load as before.
+- **`args_generator.py`.** `--risk_p`, `--snp_list`.
+- **Choice of mine, flagged to Robert:** a SNP with no input for any disease in any fold is dropped from the model.
+  The alternative keeps every pruned SNP and feeds zeros.
+- **Tests.** `tests/test_ml_risk.py` (7 more, CPU) and `tests/test_ml_risk_gpu.py` (2 more); see methods.md 4.15.
+  On GPU 3, beside a trial: `test_ml_risk.py`, `test_ml_risk_gpu.py` and `test_ml_ldseq_gpu.py`, 32 passed. The whole
+  CPU suite: 312 passed and 1 failed, as before the change (`test_a_genotype_only_model_trains_without_covariate_parameters`
+  calls Mamba, which needs a GPU). Run the suite with `--basetemp` under `/dev/shm`: from `/tmp`, another user's empty
+  `/tmp/.git` breaks 15 tests.
+- **Not yet run when written:** the simulated check of the two lists, and any real-label training.
+

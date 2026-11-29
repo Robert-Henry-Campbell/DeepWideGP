@@ -56,6 +56,34 @@ def test_a_risk_allele_run_rescores_to_its_record_and_resumes(data_dir, folds, t
 
 
 @gpu
+@pytest.mark.parametrize("mixer", MIXERS)
+def test_a_run_on_a_snp_list_with_a_cut_off_rescores_to_its_record_and_resumes(data_dir, folds, tmp_path, mixer):
+    """methods.md 4.15: --snp_list and --risk_p. The model is scored again from its checkpoint and the run's settings alone."""
+    import main_multilabel
+    import score_snapshots
+    from widedeepgp.train import build_data
+    store = build_data(make_cfg(data_dir, "multi", input_mode="snps", partition="uniform:2")).store
+    rng = np.random.default_rng(9)
+    lists = {f"chr{c}": rng.random(store.n_variants(c)) < 0.8 for c in store.chroms}
+    path = str(tmp_path / "list.npz")
+    np.savez(path, **lists)
+    listed = int(sum(v.sum() for v in lists.values()))
+    out = main_multilabel.main(_args(tmp_path, data_dir, folds, "cut", mixer, snp_list=path, risk_p=0.02))
+    config = json.load(open(os.path.join(out["run_dir"], "config.json")))
+    state = torch.load(out["best_checkpoint"], map_location="cpu", weights_only=False)["state_dict"]
+    assert 0 < config["n_snps"] < listed and config["model"]["risk_p"] == 0.02
+    assert state["risk_sign"].shape[1] == state["risk_snps"].shape[0] == config["n_snps"] == sum(config["model"]["seq_len"])
+    assert (state["risk_sign"] == 0).any() and (state["risk_sign"].abs().amax(dim=(0, 2)) == 1).all()
+    rows = score_snapshots.main(["--run", out["run_dir"], "--split", "val", "--snapshots", "best", "--device", "cuda"])
+    mean = [r["value"] for r in rows if r["snapshot"] == "best" and r["label"] == "MEAN" and r["metric"] == "auroc"]
+    assert len(mean) == 1 and abs(float(mean[0]) - out["best_val_auroc_mean"]) < 1e-4
+    out2 = main_multilabel.main(_args(tmp_path, data_dir, folds, "cut", mixer, snp_list=path, risk_p=0.02, max_epoch_equiv=2) + ["--resume"])
+    assert out2["samples_seen"] > out["samples_seen"] and len(out2["history"]) > len(out["history"])
+    with pytest.raises(ValueError):                                      # another cut-off: other tables, other SNPs
+        main_multilabel.main(_args(tmp_path, data_dir, folds, "cut", mixer, snp_list=path, risk_p=0.2, max_epoch_equiv=3) + ["--resume"])
+
+
+@gpu
 @pytest.mark.parametrize("flag,param", [("--risk_gain", "risk_gain"), ("--risk_z", "risk_lut")])
 def test_the_learned_weights_train(data_dir, folds, tmp_path, flag, param):
     import main_multilabel

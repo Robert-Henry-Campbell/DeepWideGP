@@ -93,6 +93,8 @@ def args_initial(argv=None):
     parser.add_argument('--risk_gain', action='store_true', help='with --risk: a learned weight per SNP and label on those inputs, starting at 1')
     parser.add_argument('--risk_z', action='store_true', help="with --risk: a learned weight per strength (|z| bin) of the fold GWAS's association, starting at 1")
     parser.add_argument('--risk_annot', help='with --risk: an npz of per-SNP annotation vectors (chr<c>: [n, A]); a small network turns them into a weight per label on those inputs, starting at 1')
+    parser.add_argument('--risk_p', type=float, default=None, help="with --risk: a SNP's input for a label is kept where its p value for that label in the fold GWAS is below this, and is zero otherwise; a SNP left without an input in every fold is not read")
+    parser.add_argument('--snp_list', help='SNP mode with --partition: an npz with one bool array per chromosome (chr<c>) marking the SNPs to read; each LD block keeps its marked SNPs')
     parser.add_argument('--precision', default='32', help="'32' or 'bf16' (bf16 autocast with pooling, head and loss in float32)")
     parser.add_argument('--grad_ckpt', action='store_true', help='activation checkpointing per input sequence')
     parser.add_argument('--accumulate', type=int, default=1, help='batches accumulated per optimiser step')

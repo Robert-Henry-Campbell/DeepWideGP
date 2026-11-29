@@ -1010,6 +1010,75 @@ unselected SNPs the published layout stayed at chance on simulated traits (0.51)
 On the committed code (26 November 2026) the 9 GPU tests passed. The whole CPU suite had 298 passed and 2 failed,
 both failing before this change: a test that needs the GPU (it passes there) and a timing test that fails under load.
 
+### 4.14 WideDeepGP-snp: risk-allele inputs (29 November 2026)
+
+**Name.** The network of section 4.13 with the inputs described here is WideDeepGP-snp.
+
+**What it is.** Each SNP enters the network as one input per disease, 30 in all: its standardised dosage multiplied
+by +1 or −1, the sign of its association with that disease. For a standardised dosage this is the same as counting
+the allele that raises that disease's risk. All 1,258,200 SNPs are used. Only the first layer of each LD block
+changes: its 3-SNP filter takes 30 inputs instead of 1. That adds 1.2 million weights, giving 9.57 million with
+Mamba and 10.30 million with the transformer.
+
+**Why.** The encoders have no weight per SNP (section 4.9), so the direction of each SNP's effect has to be in the
+input.
+- With minor-allele dosages the published network stayed at chance on a matched type 2 diabetes cohort; with
+  risk-allele dosages it reached the level of a polygenic score on the same SNPs (AUROC 0.50 against 0.615).
+- A SNP's risk allele differs between diseases. Among SNPs associated with two or more of the 30 diseases, the
+  directions are opposite for about one in five. So each disease has its own input.
+
+**Where the risk alleles come from.** A GWAS run at the start of every training run, on that run's training
+participants.
+- **The test.** For each SNP and disease, the score test of a linear regression of the 0/1 label on the standardised
+  dosage, adjusted for an intercept and the 12 covariates. On the same participants its z statistics correlate 0.999
+  with REGENIE's for the median disease (0.995 for the lowest), and every SNP that REGENIE passes at p ≤ 0.05 has the
+  same direction.
+- **Five folds.** The training participants are split into five folds, the same folds as in section 4.12. The test
+  is computed five times, each time without one fold. A training participant's inputs use the signs from the GWAS that
+  left their fold out. Every other participant uses the fold given by a fixed hash of their identifier.
+- **Why folds.** A GWAS that includes a participant carries their diagnosis into their own inputs. On the matched
+  cohort, a plain count of risk alleles scored an AUROC of 0.94 for participants inside the GWAS and 0.61 for new
+  participants. Choosing the signs from all participants would let the network read training labels off its inputs.
+- **What is kept.** Only the signs, saved with the model so that it can be scored later. No GWAS statistic is stored.
+
+**No SNP selection (Robert, 29 November 2026).** A count of risk alleles, which is close to what these encoders read
+from the SNPs, was scored on the tuning set for each way of selecting SNPs, at all five training sizes. With no p
+cut-off it was the best or tied for best at every size; a cut-off of p ≤ 0.001 lowered its mean AUROC by 0.009 to
+0.014. One SNP per LD cluster lowered it by 0.001 to 0.0025. So the model takes every SNP, with no clumping and no
+thresholding. The analysis is in `runs/risk_allele_selection/` of the umbrella repository.
+
+**Learned weights on the inputs (under trial).** Each option multiplies the signs by one plus a learned term that
+starts at zero, so the model starts as the plain risk-allele model.
+- **A weight per SNP and disease:** 37.7 million numbers.
+- **A weight per strength of association:** one number for each of 12 bins of |z| in the fold GWAS.
+- **A weight computed from annotations:** a small network (one hidden layer of 32 units) turns a SNP's annotation
+  vector into one weight per disease. The annotation sets tried:
+  - the 96 baseline-LD functional annotations that SBayesRC and LDpred-funct use;
+  - the 111 cell types of scPRS's whole-body single-cell atlas (for each type, the share of its cells whose
+    open-chromatin peaks hold the SNP);
+  - two subsets of the functional annotations (allele frequency and LD; coding and regulatory);
+  - the functional annotations and the cell types together.
+
+An option is added to the model if its mean tuning AUROC is even nominally above the baseline's at equal training
+(Robert, 29 November 2026); no significance test is applied. The trials run at the largest training size and are
+reported in `runs/widedeepgp_snp/` of the umbrella repository.
+
+**Simulated check.** On the pilot's five simulated traits (40,000 training participants; best linear score 0.79),
+the model with risk-allele inputs reached a mean tuning AUROC of 0.562 after a quarter of a pass. With minor-allele
+dosages the network of section 4.1 stayed at 0.512 after six passes.
+
+**Compute at the largest training size** (Mamba, batch 16, one free 48 GB GPU). The fold GWAS takes 2.3 minutes. A
+training step takes 1.9 s with signs only, 2.3 s with a weight per SNP and disease and 2.4 s with the strength
+weights; peak memory is 21 to 24 GiB. One pass over the 215,872 participants is 13,492 steps.
+
+**Tests.** `tests/test_ml_risk.py` (8) and `tests/test_ml_risk_gpu.py` (6) check:
+- the score test against a direct calculation, and the fold tables against the same calculation on decoded dosages;
+- that a fold's table does not change when the labels of its own participants are flipped;
+- that each participant's inputs carry their own fold's signs, and tuning participants those of their hash;
+- that every learned weight starts as the plain signs and trains;
+- that a run re-scores to its record from its checkpoint alone and resumes, with both mixers;
+- that a resume is refused when the fold GWAS gives other tables.
+
 ## 5. Training objective
 
 ### 5.1 Batches

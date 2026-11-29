@@ -1725,5 +1725,11 @@ SNPs; p < 0.001 only if 0.01 is the best. Plan: `~/.claude/plans/widedeepgp-snp.
   CPU suite: 312 passed and 1 failed, as before the change (`test_a_genotype_only_model_trains_without_covariate_parameters`
   calls Mamba, which needs a GPU). Run the suite with `--basetemp` under `/dev/shm`: from `/tmp`, another user's empty
   `/tmp/.git` breaks 15 tests.
-- **Not yet run when written:** the simulated check of the two lists, and any real-label training.
+- **Simulated check (13:41 to 13:52 UTC, GPU 3, beside the baseline trial; `runs/widedeepgp_snp/sim_pruned_p05` and
+  `sim_pruned_p01`, code 139edbb):** both lists learn. Mean tuning AUROC at 10,048 / 20,096 / 30,144 participants:
+  0.549, 0.557, 0.551 at p < 0.05 (48,365 SNPs) and 0.577, 0.568, 0.593 at p < 0.01 (22,833 SNPs), against 0.562,
+  0.576, 0.594 with all 157,279 SNPs (the 04:24 UTC run). The sparse trait gains from a cut-off and the polygenic one
+  loses (methods.md 4.15). About 1 s a step at batch 64 with three jobs on the GPU.
+- **Not run when written:** any real-label training on a shorter list. The two trials are queued in
+  `runs/widedeepgp_snp/chain.sh` and wait for a free GPU.
 

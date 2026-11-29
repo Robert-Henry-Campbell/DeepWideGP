@@ -1107,6 +1107,19 @@ scored from its checkpoint and the run's settings: the data are first cut down t
 **Expected sizes at the largest training size,** counted on the fold GWAS before any training: 574,507 SNPs at
 p < 0.05, 386,330 at p < 0.01 and 88,289 at p < 0.001.
 
+**Simulated check.** On the pilot's five simulated traits (40,000 training participants, 157,279 SNPs, of which the
+pruned list holds 72,600), both shorter lists learn. Mean tuning AUROC after 10,048, 20,096 and 30,144 participants:
+
+| List | SNPs read | Mean tuning AUROC at the three checks |
+|---|---|---|
+| All SNPs | 157,279 | 0.562, 0.576, 0.594 |
+| Pruned, p < 0.05 | 48,365 | 0.549, 0.557, 0.551 |
+| Pruned, p < 0.01 | 22,833 | 0.577, 0.568, 0.593 |
+
+By trait, at the third check: the trait with 20 causal SNPs scores 0.528 with all SNPs, 0.584 at p < 0.05 and 0.610 at
+p < 0.01; the trait with 20,000 causal SNPs scores 0.633, 0.538 and 0.547. A cut-off helps a sparse trait and costs a
+polygenic one. Three quarters of a pass and one seed: a check that the inputs are read, not a comparison of lists.
+
 **Tests.** `tests/test_ml_risk.py` (7 more) and `tests/test_ml_risk_gpu.py` (2 more) check:
 - the cut-off against a direct calculation: a sign stays only where |z| is above the cut-off's value, and the SNPs
   left are those with a sign in some fold;

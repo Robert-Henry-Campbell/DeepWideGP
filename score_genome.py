@@ -10,8 +10,10 @@ loader the cohorts use: its AUROC must reproduce results.json and its probabilit
 nothing is written and the call exits non-zero. A cohort is a held-out group of --held_out_dir, prepared with the
 run's own training statistics; no metric is computed on it. Outputs that exist are kept unless --force.
 
-Outputs, participant-level and owner-only: <out>/<rung>/scores/classic_deepgp/ladder/<disease>/<split>.npz with
-iid [n], labels [1], y [n, 1] and logits [n, 1] (float32, the input of the model's final sigmoid: p = sigmoid(logit)).
+Outputs, participant-level and owner-only: <out>/<rung>/scores/classic_deepgp/<experiment>/<disease>/<split>.npz
+(--experiment, default ladder) with iid [n], labels [1], y [n, 1], logits [n, 1] (float32, the input of the model's
+final sigmoid: p = sigmoid(logit)) and logit_population [n, 1]: the logits moved from the half-case batches a run
+trained on (--balanced_batches) to the training prevalence pi, logit + log(pi / (1 - pi)); the logits otherwise.
 """
 import argparse
 import ast
@@ -123,7 +125,7 @@ def write_scores(out, split, **arrays):
 def score_cell(rung, disease, a):
     """Check one finished cell on its tuning set, then write the per-person scores it lacks."""
     work = os.path.join(a.ladder, "work", rung, disease)
-    out = os.path.join(a.out, rung, "scores", "classic_deepgp", "ladder", disease)
+    out = os.path.join(a.out, rung, "scores", "classic_deepgp", a.experiment, disease)
     refuse_shared_place(out, work)
     todo = [s for s in ["val", *a.cohort] if a.force or not os.path.exists(os.path.join(out, f"{s}.npz"))]
     if not (todo or a.check_only):
@@ -140,6 +142,8 @@ def score_cell(rung, disease, a):
         raise SystemExit(f"{rung}/{disease}: the rebuilt settings {diff} differ from the checkpoint's; nothing written")
     model.load_state_dict(ckpt["state_dict"])
     model.to(a.device).eval()
+    pi = float(np.nanmean(np.asarray(dm.splits["train"]["y"], dtype=np.float64)))
+    shift = np.float32(np.log(pi / (1 - pi)) if configs.balanced_batches else 0.0)     # half cases a batch: prevalence 0.5
     dm.held_out_dir = a.held_out_dir
     y, p, logit = predict(model, dm, dm.eval_dataloder("val"), a.device)
     with open(os.path.join(res, "preds_val.pkl"), "rb") as f:
@@ -156,7 +160,7 @@ def score_cell(rung, disease, a):
         iid = np.asarray(dm.iids(split)).astype(str)          # text, so the file loads without pickle
         if len(iid) != len(y):
             raise SystemExit(f"{rung}/{disease}: {split}: the loader and its table disagree on the people")
-        path = write_scores(out, split, iid=iid, labels=np.array([disease]), y=y, logits=logit)
+        path = write_scores(out, split, iid=iid, labels=np.array([disease]), y=y, logits=logit, logit_population=logit + shift)
         print(f"  {split}: {count(len(y))} people, {count(int(np.nansum(y)))} cases -> {path}", flush=True)
 
 
@@ -181,6 +185,7 @@ def main(argv=None):
     ap.add_argument("--scheduler", default=SCHEDULER, help="the ladder's schedule.py")
     ap.add_argument("--held_out_dir", default=HELD_OUT, help="the dataset of the held-out groups")
     ap.add_argument("--out", default=OUT, help="the folder of the rungs' datasets")
+    ap.add_argument("--experiment", default="ladder", help="the scores' folder under scores/classic_deepgp")
     a = ap.parse_args(argv)
     a.cohort = a.cohort or ["asian", "black"]
     if (a.all and (a.rung or a.disease)) or (not a.all and not (a.rung and a.disease)):

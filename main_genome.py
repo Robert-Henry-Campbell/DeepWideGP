@@ -55,7 +55,39 @@ def with_full_val_auroc(base):
             auc = metrics.roc_auc_score(y, p) if 0 < y.sum() < len(y) else float('nan')   # the sanity check sees 2 batches
             self.log('val_auroc', auc)
             print(f"validation at step {self.global_step}: val_auroc {auc:.4f}", flush=True)
+            if not self.trainer.sanity_checking:
+                record_check(self, p, y, auc)
     return Model
+
+
+def record_check(model, p, y, auc):
+    """One row per tuning check in the results folder's records.csv (CLAUDE.md section 9): how far training has got
+    and the tuning loss (mean cross-entropy of the model's probabilities) and AUROC."""
+    path = os.path.join(results_folder(model.hparams.configs), 'records.csv')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new = not os.path.exists(path)
+    with open(path, 'a', newline='') as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(['check', 'step', 'epoch', 'people_seen', 'time_utc', 'tuning_loss', 'tuning_auroc'])
+        model._checks = getattr(model, '_checks', 0) + 1
+        w.writerow([model._checks, model.global_step, model.current_epoch, model.global_step * model.hparams.configs.batch_size,
+                    datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    f"{metrics.log_loss(y, np.clip(p, 1e-7, 1 - 1e-7), labels=[0, 1]):.6f}", f"{auc:.6f}"])
+
+
+class StopAfterPasses(EarlyStopping):
+    """EarlyStopping that may end a run only once `passes` full passes over the training people are over (balanced
+    batches: a pass shows every non-case once and every case at least once). The best score and the patience count run
+    over every check, so the first check past the floor that has seen `patience` checks without a new best ends it."""
+    def __init__(self, passes, **kw):
+        super().__init__(**kw)
+        self.passes = passes
+
+    def _run_early_stopping_check(self, trainer):
+        super()._run_early_stopping_check(trainer)
+        if trainer.current_epoch < self.passes:
+            trainer.should_stop = False
 
 
 def build(configs):
@@ -105,11 +137,11 @@ def main():
              log_name = log_name+'/sim'
         logger = TensorBoardLogger(save_dir=base_folder+'DeepGP/logs/', name=log_name,version=configs.exp_name) #log_graph = True
         checkpoint_callback = ModelCheckpoint(monitor=monitor_acc,save_top_k=1,mode='max')
-        callbacks = [EarlyStopping(monitor=monitor_acc, patience=configs.patience,mode="max"), checkpoint_callback]
+        callbacks = [StopAfterPasses(configs.min_passes, monitor=monitor_acc, patience=configs.patience,mode="max"), checkpoint_callback]
         ecb = True
     else:
         logger,ecb = False, False
-        callbacks = [EarlyStopping(monitor=monitor_acc, patience=configs.patience,mode="max")]
+        callbacks = [StopAfterPasses(configs.min_passes, monitor=monitor_acc, patience=configs.patience,mode="max")]
 
     trainer = pl.Trainer(
                         accelerator="gpu",
@@ -205,7 +237,7 @@ def main():
     summary = {'label': configs.label, 'rd_mode': configs.rd_mode, 'seed': fix_seed, 'val_auroc': float(auc),
                'best_val_auroc_logged': float(checkpoint_callback.best_model_score) if configs.save_log else None,
                'best_checkpoint': checkpoint_callback.best_model_path if configs.save_log else None,
-               'steps': int(trainer.global_step), 'epochs': int(trainer.current_epoch),
+               'steps': int(trainer.global_step), 'epochs': int(trainer.current_epoch), 'min_passes': configs.min_passes,
                'snps': int(configs.enc_len), 'snps_per_chrom': [int(n) for n in configs.enc_len_chr],
                'train_people': int(len(y_train)), 'train_cases': int(np.nansum(y_train)), 'val_people': int(len(y_true))}
     with open(f'{results_dir}/results.json', 'w') as f:

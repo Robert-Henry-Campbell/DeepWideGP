@@ -1745,3 +1745,35 @@ SNPs; p < 0.001 only if 0.01 is the best. Plan: `~/.claude/plans/widedeepgp-snp.
 - `methods.md` 4.14 and 4.15 say so, with Kaplan et al. (2020) as the reason the relation is of wider interest; the
   reference is added to the list.
 
+
+## 2026-11-30 (00:55 UTC) — Classic DeepGP on the synthetic ladder: the one-pass floor, per-check records, population-scale scores (Robert, 30 Nov 2026)
+
+Robert asked for classic DeepGP to be made ready for a long run on synthetic world r2 (all rungs; not launched).
+Robert's synthetic rules (relayed on 30 Nov by the master synth session): 37 runs, at least one full pass before a run
+may stop, the best check kept. The run itself (SNP choice at start-up, synthgp's data module, scoring) lives in
+DeepWideGP-Scripts `scripts/classic-deepgp-comparator/` (`synthetic_run.py`, `synthetic_chain.sh`; methods.md
+"Synthetic ladder"). Changes here, none to the network:
+- **`main_genome.py`.**
+  - `StopAfterPasses`: Lightning's EarlyStopping, but a stop is withheld until `--min_passes` epochs are over. Best score
+    and patience count over every check, so the first check after the floor that has `patience` checks without a new
+    best ends the run. With 0 (the default) it is the published rule.
+  - `record_check`: each real tuning check (not the sanity check) appends a row to `records.csv` in the results folder
+    (check, step, epoch, people seen, time, tuning loss as the mean cross-entropy of the probabilities, AUROC), for
+    CLAUDE.md section 9.
+  - `results.json` records `min_passes`.
+- **`args_generator.py`.** `--min_passes` (default 0).
+- **`score_genome.py`.**
+  - `--experiment` (default `ladder`) names the scores' folder (`scores/classic_deepgp/<experiment>/`).
+  - Every npz also holds `logit_population`: for a run trained on half-case batches, logit + log(pi / (1 - pi)) with pi
+    the training prevalence; otherwise the logits. synthgp's evaluator needs population-scale logits.
+- **Tests.**
+  - `tests/test_main_genome_training.py`, 7 tests on the CPU with toy Lightning modules: no floor equals EarlyStopping;
+    the stop comes at the first check after one pass; a new best inside the pass restarts the count; patience applies
+    after the floor; two passes; records rows and the hook skipping the sanity check.
+  - `tests/test_score_genome.py`: the shift for balanced runs and its absence otherwise; the experiment folder.
+- **Test results.** All the tests touching these files pass except two that fail on the committed code too:
+  `test_ml_train.py::test_a_genotype_only_model_trains_without_covariate_parameters` (needs a GPU) and
+  `test_ml_wide.py::test_free_workers_take_the_next_trial` (timing of search workers; fails the same way on a clean
+  archive of widening). Run with `--basetemp` under `/dev/shm`.
+- **Not run when written:** any GPU training on synthetic data. The chain's first card runs the GPU check
+  (Scripts `gpu_check.py`) before any run.

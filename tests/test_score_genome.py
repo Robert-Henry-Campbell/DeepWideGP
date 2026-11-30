@@ -175,7 +175,7 @@ def test_a_reproduced_cell_writes_owner_only_scores_of_the_tuning_set_and_each_c
     v, h = (np.load(cell / f"{s}.npz", allow_pickle=False) for s in ("val", "heldx"))
     for name, z in (("val", v), ("heldx", h)):
         assert stat.S_IMODE(os.stat(cell / f"{name}.npz").st_mode) == 0o600
-        assert sorted(z.files) == ["iid", "labels", "logits", "y"]
+        assert sorted(z.files) == ["iid", "labels", "logit_population", "logits", "y"]
         assert z["iid"].dtype.kind == "U" and z["labels"].dtype.kind == "U" and z["labels"].tolist() == [DISEASE]
         assert z["y"].dtype == z["logits"].dtype == np.float32
         assert z["y"].shape == z["logits"].shape == (len(z["iid"]), 1) == (90, 1)
@@ -186,6 +186,13 @@ def test_a_reproduced_cell_writes_owner_only_scores_of_the_tuning_set_and_each_c
     assert np.allclose(1 / (1 + np.exp(-v["logits"].astype(np.float64))), run["p"], rtol=0, atol=1e-7)
     # the same people under other names, in a copy of the store: prepared with the run's statistics, scored alike
     assert np.array_equal(h["logits"], v["logits"]) and np.array_equal(h["y"], v["y"])
+    # half cases in every training batch (--balanced_batches): moved to the training prevalence, the same shift for all
+    dm, _ = main_genome.build(sg.cell_configs(RUNG, DISEASE, str(D), ARGS))
+    pi = float(np.nanmean(dm.splits["train"]["y"]))
+    assert 0.02 < pi < 0.5
+    for z in (v, h):
+        assert z["logit_population"].dtype == np.float32
+        assert np.allclose(z["logit_population"] - z["logits"], np.log(pi / (1 - pi)), rtol=0, atol=1e-5)
     log = open(os.path.join(held, "access.log")).read().splitlines()
     assert log and all("\tsplit=heldx\t" in line for line in log)
     printed = capsys.readouterr().out
@@ -360,3 +367,19 @@ def test_a_trained_classic_model_is_rescored_to_its_record_and_a_held_out_copy_s
     assert np.array_equal(v["y"], y0) and np.array_equal(v["iid"], val_ids(D))
     assert np.allclose(1 / (1 + np.exp(-v["logits"].astype(np.float64))), p0, rtol=0, atol=1e-6)
     assert np.allclose(h["logits"], v["logits"], rtol=0, atol=1e-6) and np.array_equal(h["y"], v["y"])
+
+
+def test_the_experiment_names_the_folder_and_unbalanced_runs_keep_their_logits(tmp_path, monkeypatch):
+    D, sched, held = ladder(tmp_path)
+    plain = [a for a in ARGS if a != "--balanced_batches"]
+    monkeypatch.setattr(sys.modules[__name__], "ARGS", plain)
+    sched.write_text(f"import sys\nR, D, CODE = sys.argv[1:4]\nARGS = {plain!r}\nRUNGS = [{RUNG!r}]\n")
+    fake_run(D)
+    monkeypatch.setattr(sg, "build", stub_build)
+    sg.main(["--rung", RUNG, "--disease", DISEASE, "--ladder", str(D), "--scheduler", str(sched), "--held_out_dir", held,
+             "--out", str(tmp_path / "data"), "--cohort", "heldx", "--device", "cpu", "--experiment", "synthetic"])
+    cell = tmp_path / "data" / RUNG / "scores" / "classic_deepgp" / "synthetic" / DISEASE
+    assert sorted(os.listdir(cell)) == ["heldx.npz", "val.npz"]
+    assert not (tmp_path / "data" / RUNG / "scores" / "classic_deepgp" / "ladder").exists()
+    z = np.load(cell / "val.npz")
+    assert np.array_equal(z["logit_population"], z["logits"])

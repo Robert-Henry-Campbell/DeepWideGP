@@ -64,6 +64,8 @@ def args_initial(argv=None):
     parser.add_argument('--snp_stats', default='store', help="SNP scaling statistics: 'store' (computed over all samples at conversion) or 'train' (recomputed on the training split, as the pickle loader does)")
     parser.add_argument('--balanced_batches', action='store_true', help='main_genome.py: half cases in every batch; an epoch shows every non-case once, the cases as often as that takes')
     parser.add_argument('--min_passes', type=int, default=0, help='main_genome.py: early stopping may end a run only after this many full passes over the training people (the synthetic study: 1)')
+    parser.add_argument('--sparse_checks_after', type=int, default=0, help='main_genome.py: after this many batches, check the tuning set only every --sparse_check_every batches (0: every 300 throughout, as published; the synthetic study: 12000)')
+    parser.add_argument('--sparse_check_every', type=int, default=3000, help='main_genome.py: the check interval after --sparse_checks_after (batches); --patience still counts 300-batch checks')
     parser.add_argument('--pos_mode', help="positions for the positional embedding: 'index' or 'pos' (default: what store.json says)")
 
     # ---- multi-disease training (widedeepgp / main_multilabel.py; main_genome.py ignores these) ----

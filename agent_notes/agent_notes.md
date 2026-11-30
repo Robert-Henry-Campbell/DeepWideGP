@@ -1777,3 +1777,31 @@ DeepWideGP-Scripts `scripts/classic-deepgp-comparator/` (`synthetic_run.py`, `sy
   archive of widening). Run with `--basetemp` under `/dev/shm`.
 - **Not run when written:** any GPU training on synthetic data. The chain's first card runs the GPU check
   (Scripts `gpu_check.py`) before any run.
+
+## 2026-11-30 (02:10 UTC) — Classic DeepGP: sparser tuning checks after 12,000 batches, early stopping counted in batches (Robert, 30 Nov 2026)
+
+Robert approved (via the master synth session) a check schedule for the synthetic ladder: tuning checks every 300
+batches for the first 12,000 batches, then every 3,000; patience stays 3,000 batches; the one-pass floor, the 30-pass
+cap and keeping the best check are unchanged. Replayed on the real ladder's 150 per-check records it keeps every run's
+best check and saves about 35% of the synthetic runs' GPU-hours (checks on 50,000 tuning people are about half of a
+run there). It departs from the published code after 12,000 batches.
+- **`main_genome.py`.**
+  - `StopRule` replaces `StopAfterPasses` (which wrapped Lightning's EarlyStopping): patience in batches
+    (`--patience` x 300), the floor (`--min_passes`) and the best over every check. With the published every-300
+    schedule it is EarlyStopping(patience=10), checked on the real records (below).
+  - `CheckSchedule` sets Lightning's `val_check_batch` after each batch (300 up to `--sparse_checks_after`, then
+    `--sparse_check_every`). Lightning 2.0.8 decides a check from that counter in `on_advance_end`, after
+    `on_train_batch_end`; read in its source.
+  - `is_check()` names the same steps, for tests and replays.
+  - `results.json` records both new settings.
+- **`args_generator.py`.** `--sparse_checks_after` (default 0: as published), `--sparse_check_every` (default 3000).
+- **Tests** (`tests/test_main_genome_training.py`, 11, CPU).
+  - The earlier stopping tests, on `StopRule`.
+  - The schedule's check steps, against `is_check()`.
+  - Patience staying in batches across the switch, and inconsistent schedules refused.
+  - The 150 real-ladder runs replayed. With the published schedule, the rule ends each where it ended, or at the
+    30-pass cap (6 runs of the smallest rung; results.json says 30 passes for a seventh, which patience stopped inside
+    its 30th pass), with the same best check. With the synthetic schedule, every run keeps its recorded best check and
+    AUROC.
+- **Test results.** Classic DeepGP tests 44 passed, 1 skipped (needs a GPU). Wider set: the same two failures as on the
+  committed code (`test_ml_train` needs a GPU; `test_ml_wide` worker timing).

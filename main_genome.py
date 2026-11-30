@@ -9,6 +9,7 @@ import torch
 # contain argparse.Namespace and numpy objects that fail safe unpickling.
 _original_torch_load = torch.load
 torch.load = lambda *args, **kwargs: _original_torch_load(*args, **{**kwargs, 'weights_only': False})
+import math
 import random
 import csv
 import json
@@ -22,7 +23,7 @@ from sklearn import metrics
 from models import DeepGP
 from utils import SNPPCACHRDataModule
 from genostore.datamodule import SNPStoreDataModule, is_store_dataset
-from pytorch_lightning.callbacks.early_stopping import EarlyStopping
+from pytorch_lightning.callbacks import Callback
 from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.callbacks import ModelCheckpoint
 from args_generator import args_initial
@@ -76,18 +77,47 @@ def record_check(model, p, y, auc):
                     f"{metrics.log_loss(y, np.clip(p, 1e-7, 1 - 1e-7), labels=[0, 1]):.6f}", f"{auc:.6f}"])
 
 
-class StopAfterPasses(EarlyStopping):
-    """EarlyStopping that may end a run only once `passes` full passes over the training people are over (balanced
-    batches: a pass shows every non-case once and every case at least once). The best score and the patience count run
-    over every check, so the first check past the floor that has seen `patience` checks without a new best ends it."""
-    def __init__(self, passes, **kw):
-        super().__init__(**kw)
-        self.passes = passes
+VAL_EVERY = 300          # the published code's tuning check: every 300 batches
 
-    def _run_early_stopping_check(self, trainer):
-        super()._run_early_stopping_check(trainer)
-        if trainer.current_epoch < self.passes:
-            trainer.should_stop = False
+
+def is_check(step, every=VAL_EVERY, sparse_after=0, sparse_every=3000):
+    """Whether a tuning check falls after `step` batches: every `every` batches, and only every `sparse_every` past
+    `sparse_after` (0: never sparser). CheckSchedule makes Lightning check exactly at these steps."""
+    return step % (sparse_every if sparse_after and step > sparse_after else every) == 0
+
+
+class CheckSchedule(Callback):
+    """Checks every `every` batches up to `sparse_after`, then every `sparse_every` (the synthetic study's schedule,
+    Robert, 30 Nov 2026), by setting the interval Lightning counts batches against after each batch."""
+    def __init__(self, every, sparse_after, sparse_every):
+        if sparse_after % sparse_every or sparse_every % every:
+            raise ValueError("the sparse interval must divide the switch point and be a multiple of the dense one")
+        self.every, self.sparse_after, self.sparse_every = every, sparse_after, sparse_every
+
+    def on_train_batch_end(self, trainer, *args):
+        trainer.val_check_batch = self.sparse_every if trainer.global_step >= self.sparse_after else self.every
+
+
+class StopRule(Callback):
+    """The published early stopping counted in batches: a run ends at the first check that comes `patience` batches or
+    more after its best check, but not before `passes` full passes over the training people (balanced batches: a pass
+    shows every non-case once and every case at least once). With checks every 300 batches and patience 10 x 300 this
+    is Lightning's EarlyStopping(patience=10) of the published code; it stays 3,000 batches when checks are sparser."""
+    def __init__(self, patience, passes=0, monitor='val_auroc'):
+        self.patience, self.passes, self.monitor = patience, passes, monitor
+        self.best, self.best_step = -math.inf, 0
+
+    def update(self, score, step, epoch):
+        """One check's score after `step` batches, in pass `epoch` (0-based); True when the run ends here."""
+        if score > self.best:                      # a NaN is never a new best
+            self.best, self.best_step = score, step
+            return False
+        return step - self.best_step >= self.patience and epoch >= self.passes
+
+    def on_validation_end(self, trainer, pl_module):
+        if not trainer.sanity_checking and self.update(float(trainer.callback_metrics[self.monitor]), trainer.global_step,
+                                                       trainer.current_epoch):
+            trainer.should_stop = True
 
 
 def build(configs):
@@ -137,18 +167,20 @@ def main():
              log_name = log_name+'/sim'
         logger = TensorBoardLogger(save_dir=base_folder+'DeepGP/logs/', name=log_name,version=configs.exp_name) #log_graph = True
         checkpoint_callback = ModelCheckpoint(monitor=monitor_acc,save_top_k=1,mode='max')
-        callbacks = [StopAfterPasses(configs.min_passes, monitor=monitor_acc, patience=configs.patience,mode="max"), checkpoint_callback]
+        callbacks = [StopRule(configs.patience * VAL_EVERY, configs.min_passes, monitor_acc), checkpoint_callback]
         ecb = True
     else:
         logger,ecb = False, False
-        callbacks = [StopAfterPasses(configs.min_passes, monitor=monitor_acc, patience=configs.patience,mode="max")]
+        callbacks = [StopRule(configs.patience * VAL_EVERY, configs.min_passes, monitor_acc)]
+    if configs.sparse_checks_after:
+        callbacks.append(CheckSchedule(VAL_EVERY, configs.sparse_checks_after, configs.sparse_check_every))
 
     trainer = pl.Trainer(
                         accelerator="gpu",
                         devices=configs.gpus,
                         callbacks=callbacks,
                         max_epochs=30,
-                        val_check_interval=300,
+                        val_check_interval=VAL_EVERY,
                         check_val_every_n_epoch=None,   # every 300 batches, counted across epochs (shorter ones too)
                         logger=logger,
                         enable_checkpointing = ecb,
@@ -238,6 +270,7 @@ def main():
                'best_val_auroc_logged': float(checkpoint_callback.best_model_score) if configs.save_log else None,
                'best_checkpoint': checkpoint_callback.best_model_path if configs.save_log else None,
                'steps': int(trainer.global_step), 'epochs': int(trainer.current_epoch), 'min_passes': configs.min_passes,
+               'sparse_checks_after': configs.sparse_checks_after, 'sparse_check_every': configs.sparse_check_every,
                'snps': int(configs.enc_len), 'snps_per_chrom': [int(n) for n in configs.enc_len_chr],
                'train_people': int(len(y_train)), 'train_cases': int(np.nansum(y_train)), 'val_people': int(len(y_true))}
     with open(f'{results_dir}/results.json', 'w') as f:

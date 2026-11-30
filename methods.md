@@ -1142,6 +1142,62 @@ polygenic one. Three quarters of a pass and one seed: a check that the inputs ar
 - that a run with a list and a cut-off re-scores to its record from its checkpoint alone and resumes, with both
   mixers, and that a resume with another cut-off is refused.
 
+### 4.16 WideDeepGP-ridge on the synthetic traits (30 November 2026)
+
+**Question.** How WideDeepGP-ridge, the final model of section 4.12, scales with training size on traits whose
+architecture is known. It runs beside the five published deep models of the synthetic study (synthetic-data
+`methods.md` 2.8).
+
+**Data.**
+- World r2, one model per trait, covariates birth year and sex.
+- The additive, average non-additive and highest non-additive traits at ten training sizes, 13,199 to 6,907,904.
+  Up to 215,872 these are the real training participants with synthetic labels. Above that they are those people
+  followed by generated people.
+- The four single-mechanism traits (dominance, epistasis, gene-by-sex, gene-by-age) at 1,726,976.
+- 34 runs, seed 1 only (Robert, 30 November 2026).
+
+**The fixed first layer, fitted for each rung on its own training people.** The estimator is the real ladder's:
+- per LD block, each trait's labels, after removing the linear effect of the covariates, are regressed on the
+  block's standardised dosages;
+- three penalties, λ = M/h² with h² of 0.05, 0.15 and 0.45;
+- five folds, each person scored by the fit that left them out, plus a fit on everyone.
+
+No GWAS is used. Three things differ from the real ladder:
+- **Width.** With one trait there are three weights per SNP, not 90, so the table is 3 wide instead of 32. The
+  block's small network becomes 3 → 12 → 32 instead of 32 → 128 → 32; the rest of the model is unchanged.
+  - The basis and scaling are the real ladder's. Each fold's weights are put in the basis of the full fit's right
+    singular vectors, which with three columns is only a rotation.
+  - The table is scaled so the block tokens have unit spread over 2,048 training people.
+  - Fitting the traits jointly into one wider table would give each trait's model the other traits' fits, so it is
+    not done. The traits of a rung share one pass over the genotypes, but each trait's weights use only its own
+    labels.
+- **Generated people.** Their genotypes are assembled from their recipes as the model reads them, chromosome by
+  chromosome. They are standardised exactly as the model standardises them. Products are taken in 32-bit and summed in
+  64-bit; the real ladder used 64-bit throughout. The weights then agree with a direct 64-bit fit to about 10⁻⁶
+  relative.
+- **Folds.** Folds are a fixed hash of each person's ID, the rule the real ladder uses for everyone outside its
+  training table.
+
+**Training.**
+- The settings of section 4.12, unchanged and chosen on the real top rung: batch 32, the same learning rate, weight
+  decay and dropout, a cosine schedule over 20 passes, one head, and stopping after 16 checks without a gain, never
+  before 2,000 steps.
+- The checks are four a pass, on the first 50,000 synthetic tuning people. So no run stops before every person has
+  been seen at least four times, which meets the study's rule of at least one pass.
+- With one trait, the per-disease loss normalisation becomes a constant factor.
+
+**Scoring.**
+- Each run's best checkpoint is re-scored on the tuning people and must give back its training record.
+- It is then scored on all 500,000 synthetic tuning people and on the 20,000 real tuning participants. Each score is
+  set against the trait's floor and linear ceiling, with intervals from a bootstrap over founder groups, as for every
+  model of the study.
+
+**What this cannot show.**
+- The settings were chosen on real diseases at 215,872 people and are not searched here. Larger rungs may favour
+  other settings.
+- A fixed additive score per block leaves within-block dominance and epistasis to the network's view of block sums.
+  Gene-by-sex and gene-by-age can act only through the covariate token's interplay with those sums, never SNP by SNP.
+
 ## 5. Training objective
 
 ### 5.1 Batches

@@ -1060,7 +1060,8 @@ signs by one plus a learned term that starts at zero, so the model starts as the
   - two subsets of the functional annotations: allele frequency and LD (17); coding and regulatory (30).
 
 An option was to be added to the model if its best mean tuning AUROC was even nominally above the baseline's (Robert,
-29 November 2026), with no significance test. None was, so WideDeepGP-snp takes the plain signs. At 215,872 training
+29 November 2026), with no significance test. None was. WideDeepGP-snp is therefore the plain model, with risk-allele
+signs only, in every later analysis (Robert, 1 December 2026). At 215,872 training
 participants (one seed) the plain model's best mean tuning AUROC was 0.6669, after two passes. The strength weights
 came closest, 0.0003 below (95% CI −0.0008 to +0.0001), and the annotation sets judged were 0.0004 to 0.0013 below.
 Every model peaked after two passes and declined with more, so all were stopped by decision before their stopping

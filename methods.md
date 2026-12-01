@@ -1041,16 +1041,15 @@ participants.
   participants. Choosing the signs from all participants would let the network read training labels off its inputs.
 - **What is kept.** Only the signs, saved with the model so that it can be scored later. No GWAS statistic is stored.
 
-**SNP list (under test; Robert, 29 November 2026).** A count of risk alleles, which is close to what these encoders
+**SNP list (Robert, 29 November 2026).** A count of risk alleles, which is close to what these encoders
 read from the SNPs, was scored on the tuning set for each way of selecting SNPs, at all five training sizes. With no p
 cut-off it was the best or tied for best at every size; a cut-off of p ≤ 0.001 lowered its mean AUROC by 0.009 to
 0.014. One SNP per LD cluster lowered it by 0.001 to 0.0025. That shows how much signal each list holds. It does not
-show whether a trained network detects it. The model takes every SNP for now. It will be compared with itself on
-shorter lists once its learned weights are settled (section 4.15). The analysis is in `runs/risk_allele_selection/`
-of the umbrella repository.
+show whether a trained network detects it. The model takes every SNP. Its comparison with itself on shorter lists
+(section 4.15) has not been run. The analysis is in `runs/risk_allele_selection/` of the umbrella repository.
 
-**Learned weights on the inputs (under trial).** Each option multiplies the signs by one plus a learned term that
-starts at zero, so the model starts as the plain risk-allele model.
+**Learned weights on the inputs (tested at the largest training size; none adopted).** Each option multiplies the
+signs by one plus a learned term that starts at zero, so the model starts as the plain risk-allele model.
 - **A weight per SNP and disease:** 37.7 million numbers.
 - **A weight per strength of association:** one number for each of 12 bins of |z| in the fold GWAS.
 - **A weight computed from annotations:** a small network (one hidden layer of 32 units) turns a SNP's annotation
@@ -1058,12 +1057,18 @@ starts at zero, so the model starts as the plain risk-allele model.
   - the 96 baseline-LD functional annotations that SBayesRC and LDpred-funct use;
   - the 111 cell types of scPRS's whole-body single-cell atlas (for each type, the share of its cells whose
     open-chromatin peaks hold the SNP);
-  - two subsets of the functional annotations (allele frequency and LD; coding and regulatory);
-  - the functional annotations and the cell types together.
+  - two subsets of the functional annotations: allele frequency and LD (17); coding and regulatory (30).
 
-An option is added to the model if its best mean tuning AUROC is even nominally above the baseline's, each trained
-to completion (Robert, 29 November 2026); no significance test is applied. The trials run at the largest training size and are
-reported in `runs/widedeepgp_snp/` of the umbrella repository.
+An option was to be added to the model if its best mean tuning AUROC was even nominally above the baseline's (Robert,
+29 November 2026), with no significance test. None was, so WideDeepGP-snp takes the plain signs. At 215,872 training
+participants (one seed) the plain model's best mean tuning AUROC was 0.6669, after two passes. The strength weights
+came closest, 0.0003 below (95% CI −0.0008 to +0.0001), and the annotation sets judged were 0.0004 to 0.0013 below.
+Every model peaked after two passes and declined with more, so all were stopped by decision before their stopping
+rule ended them. The weight per SNP and disease, which over-fitted in its third pass, and the cell types were stopped
+earliest and not judged. The functional annotations and cell types together were dropped before training, and a
+baseline with a transformer in each LD block was stopped before its first check (1.45 times slower per step). The
+plain model was 0.0063 below a logistic regression on the covariates and the plain sum of its own inputs. The trials,
+what each option learned, and the reasons are reported in `runs/widedeepgp_snp/` of the umbrella repository.
 
 **Simulated check.** On the pilot's five simulated traits (40,000 training participants; best linear score 0.79),
 the model with risk-allele inputs reached a mean tuning AUROC of 0.562 after a quarter of a pass. With minor-allele
@@ -1083,9 +1088,10 @@ weights; peak memory is 21 to 24 GiB. One pass over the 215,872 participants is 
 
 ### 4.15 Shorter SNP lists for WideDeepGP-snp (29 November 2026)
 
-**What it is.** Two ways of giving WideDeepGP-snp fewer SNPs. The trained comparison of SNP lists will use them
-together. That comparison waits until the model's learned weights (section 4.14) are settled, so that the best SNP
-count and parameter count are found for the model that will be used (Robert, 29 November 2026).
+**What it is.** Two ways of giving WideDeepGP-snp fewer SNPs, to be used together in a trained comparison of SNP
+lists. That comparison was deferred until the model's learned weights were settled, so that the best SNP count and
+parameter count are found for the model that will be used (Robert, 29 November 2026). They were settled on 1 December
+2026, with none adopted (section 4.14); the comparison has not been run.
 - **A list of SNPs to read (`--snp_list`).** A file marks the SNPs to read. Every LD block keeps its marked SNPs, in
   order. A block left without one is dropped, so the model has one encoder per remaining block. The list used is the
   label-free LD pruning at classic DeepGP's clumping parameters (r² 0.7 within 500 kb, on the LD reference panel,

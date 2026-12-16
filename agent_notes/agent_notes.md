@@ -1805,3 +1805,11 @@ run there). It departs from the published code after 12,000 batches.
     AUROC.
 - **Test results.** Classic DeepGP tests 44 passed, 1 skipped (needs a GPU). Wider set: the same two failures as on the
   committed code (`test_ml_train` needs a GPU; `test_ml_wide` worker timing).
+
+## 2026-12-16 (20:30 UTC) — Classic DeepGP's scorer locks the test set (Robert, 16 Dec 2026: the test set is opened)
+
+- **`score_genome.py`.** `--cohort test` scores the locked test participants, as the other models' scorers do: it is
+  refused without `--unlock_test`, and every access is logged in the run's work folder (`test_access.log`). No metric is
+  computed on it. Nothing else changes.
+- **Tests.** One more in `tests/test_score_genome.py` (refusal, log, people in file order, no metric); 19 passed, 1
+  skipped (needs a GPU).

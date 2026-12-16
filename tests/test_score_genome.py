@@ -269,6 +269,24 @@ def test_check_only_writes_nothing_and_reads_no_held_out_person(tmp_path, monkey
     assert not (tmp_path / "data").exists() and not os.path.exists(os.path.join(held, "access.log"))
 
 
+def test_the_test_split_is_locked_logged_and_gets_no_metric(tmp_path, monkeypatch, capsys):
+    D, sched, held = ladder(tmp_path)
+    fake_run(D)
+    monkeypatch.setattr(sg, "build", stub_build)
+    log = D / "work" / RUNG / DISEASE / "test_access.log"
+    with pytest.raises(SystemExit, match="locked"):
+        score(D, sched, held, tmp_path / "data", "--cohort", "test")
+    assert not log.exists() and not (tmp_path / "data").exists()
+    cell = score(D, sched, held, tmp_path / "data", "--cohort", "test", "--unlock_test")
+    assert len(log.read_text().splitlines()) == 1 and "split=test" in log.read_text()
+    z = np.load(cell / "test.npz", allow_pickle=False)
+    table = pd.read_csv(D / "datasets" / DISEASE / RUNG / "samples_test.tsv", sep="\t", dtype={"IID": str})
+    assert np.array_equal(z["iid"], table["IID"].to_numpy(str)) and np.isfinite(z["logits"]).all()
+    assert sum("AUROC" in line for line in capsys.readouterr().out.splitlines()) == 1          # the tuning set's only
+    score(D, sched, held, tmp_path / "other")                                                  # other cohorts: no log line
+    assert len(log.read_text().splitlines()) == 1
+
+
 def test_outputs_that_exist_are_kept_unless_forced(tmp_path, monkeypatch, capsys):
     D, sched, held = ladder(tmp_path)
     fake_run(D)

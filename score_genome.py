@@ -3,12 +3,14 @@
     python score_genome.py --rung hm3plus_n13199 --disease I10 [--cohort asian --cohort black] [--device cuda]
     python score_genome.py --rung hm3plus_n13199 --disease I10 --check_only      # the tuning-set check alone
     python score_genome.py --all                                                 # every finished cell
+    python score_genome.py ... --cohort test --unlock_test                       # the locked test set, once
 
 A cell's settings are rebuilt as the ladder's scheduler launched main_genome.py (ARGS, read from schedule.py) and must
 equal those saved in the run's best checkpoint, whose weights are loaded. The tuning set is scored first, through the
 loader the cohorts use: its AUROC must reproduce results.json and its probabilities preds_val.pkl, within TOL, or
 nothing is written and the call exits non-zero. A cohort is a held-out group of --held_out_dir, prepared with the
-run's own training statistics; no metric is computed on it. Outputs that exist are kept unless --force.
+run's own training statistics; no metric is computed on it. Outputs that exist are kept unless --force. The test split
+is locked: it needs --unlock_test, and every access is logged in the run's work folder (test_access.log).
 
 Outputs, participant-level and owner-only: <out>/<rung>/scores/classic_deepgp/<experiment>/<disease>/<split>.npz
 (--experiment, default ladder) with iid [n], labels [1], y [n, 1], logits [n, 1] (float32, the input of the model's
@@ -21,6 +23,7 @@ import glob
 import json
 import os
 import pickle
+import time
 
 import numpy as np
 import torch
@@ -155,6 +158,9 @@ def score_cell(rung, disease, a):
     if a.check_only:
         return
     for split in todo:
+        if split == "test":
+            with open(os.path.join(work, "test_access.log"), "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\tsplit=test\n")
         if split != "val":
             y, _, logit = predict(model, dm, dm.eval_dataloder(split), a.device)
         iid = np.asarray(dm.iids(split)).astype(str)          # text, so the file loads without pickle
@@ -178,6 +184,7 @@ def main(argv=None):
     ap.add_argument("--disease")
     ap.add_argument("--all", action="store_true", help="every finished cell (the scheduler's results/)")
     ap.add_argument("--cohort", action="append", help="a held-out group, repeatable (default: asian and black)")
+    ap.add_argument("--unlock_test", action="store_true", help="required for --cohort test; the access is logged")
     ap.add_argument("--check_only", action="store_true", help="score the tuning set and check it; write nothing")
     ap.add_argument("--force", action="store_true", help="rewrite outputs that exist")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -188,6 +195,8 @@ def main(argv=None):
     ap.add_argument("--experiment", default="ladder", help="the scores' folder under scores/classic_deepgp")
     a = ap.parse_args(argv)
     a.cohort = a.cohort or ["asian", "black"]
+    if "test" in a.cohort and not a.unlock_test:
+        raise SystemExit("the test split is locked: pass --unlock_test once every choice is recorded")
     if (a.all and (a.rung or a.disease)) or (not a.all and not (a.rung and a.disease)):
         ap.error("give --rung and --disease, or --all")
     for rung, disease in finished_cells(a.scheduler) if a.all else [(a.rung, a.disease)]:

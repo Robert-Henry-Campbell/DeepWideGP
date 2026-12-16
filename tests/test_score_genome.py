@@ -246,6 +246,19 @@ def test_a_cell_that_does_not_reproduce_its_record_writes_nothing(tmp_path, monk
     assert not os.path.exists(os.path.join(held, "access.log"))     # no held-out person was read
 
 
+def test_a_saturated_run_is_judged_by_its_rounded_probabilities():
+    """Large logits round to probabilities of exactly 1, which tie people the logits still rank: the record, made from
+    the probabilities, is reproduced all the same; logits of another model are not."""
+    from sklearn.metrics import roc_auc_score
+    logit = np.array([[-1.0], [0.5], [30.0], [40.0], [35.0], [0.1]], dtype=np.float32)
+    y = np.array([[0], [1], [1], [0], [1], [0]], dtype=np.float32)
+    p = torch.sigmoid(torch.from_numpy(logit)).numpy()
+    record = {"val_auroc": float(roc_auc_score(y, p))}
+    assert roc_auc_score(y, logit) != pytest.approx(record["val_auroc"])
+    assert sg.tuning_check(y, p, logit, record, (y, p)) == (record["val_auroc"], [])
+    assert "logits" in sg.tuning_check(y, p, -logit, record, (y, p))[1][0]
+
+
 def test_differences_within_the_tolerance_pass(tmp_path, monkeypatch):
     D, sched, held = ladder(tmp_path)
     run = fake_run(D)

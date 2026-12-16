@@ -102,7 +102,8 @@ def tuning_check(y, p, logit, record, preds):
     if off:
         bad.append(f"{count(off)} of {count(len(p))} probabilities differ from preds_val.pkl by more than {TOL:g} "
                    f"(mean difference {np.abs(p - p0).mean():.1e})")
-    for what, s in (("probabilities", p), ("logits", logit)):
+    # a saturated run's float32 probabilities tie people whose logits differ: the logits are judged as the model rounds them
+    for what, s in (("probabilities", p), ("logits", torch.sigmoid(torch.from_numpy(logit)).numpy())):
         a = roc_auc_score(y[:, 0], s[:, 0])
         if not abs(a - record["val_auroc"]) <= TOL:
             bad.append(f"the AUROC of the {what}, {a:.6f}, is not the recorded {record['val_auroc']:.6f}")

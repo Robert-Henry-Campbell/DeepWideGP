@@ -1813,3 +1813,6 @@ run there). It departs from the published code after 12,000 batches.
   computed on it. Nothing else changes.
 - **Tests.** One more in `tests/test_score_genome.py` (refusal, log, people in file order, no metric); 19 passed, 1
   skipped (needs a GPU).
+- **20:25 UTC, the same file.** The tuning check judges the logits after the model's own float32 sigmoid. A saturated run
+  (E66 at 53,498 people: some probabilities round to exactly 1) reproduced its probabilities and its recorded AUROC, but
+  its raw logits rank the tied people and gave 0.5546 instead of 0.5540, so the run was refused. One more test.
